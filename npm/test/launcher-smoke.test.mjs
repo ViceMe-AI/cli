@@ -96,16 +96,6 @@ test(
     await stat(
       path.join(codexHome, "skills", "viceme-tip", "templates", "single-html.html"),
     );
-    await stat(
-      path.join(
-        codexHome,
-        "skills",
-        "viceme-danmaku",
-        "assets",
-        "react-tailwind",
-        "danmaku-blueprint.tsx",
-      ),
-    );
     await stat(path.join(configHome, "config.json"));
   },
 );

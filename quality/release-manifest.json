@@ -7,8 +7,8 @@
       "skill_version": "0.16.0-beta.1",
       "minimum_cli_version": "0.16.0-beta.1",
       "cli_compatibility": ">=0.16.0-beta.1 <0.17.0",
-      "full_skill_bundle_digest": "sha256:40d65aaff6c9f604c46ba29c9bed685692782ed384b58f948f7b8d8219aa9bcf",
-      "embedded_content_digest": "sha256:92a223018b69c0de4ab348106d065bf8771bac07bc909ea7281e3890dd0f678b"
+      "full_skill_bundle_digest": "sha256:a233ee605981b2d1376ff90177beedf856768555b6467ffc4c777bcca32a2de2",
+      "embedded_content_digest": "sha256:02ade92f8206cf295d759be89d8c074180c175a5a6c2f7061defc1424cff9e4b"
     },
     "viceme-publish": {
       "skill_version": "0.16.0-beta.1",

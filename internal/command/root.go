@@ -235,6 +235,7 @@ func NewRoot(dependencies Dependencies) (*cobra.Command, *Runtime, error) {
 	root.AddCommand(newSkillCommand(runtime))
 	root.AddCommand(newPublicationCommand(runtime))
 	root.AddCommand(newCreatorAppCommand(runtime))
+	root.AddCommand(newAccessCommand(runtime))
 	return root, runtime, nil
 }
 
