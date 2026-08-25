@@ -1,57 +1,52 @@
 package command
 
 import (
+	"bytes"
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
+	"github.com/ViceMe-AI/cli/internal/api"
 	"github.com/ViceMe-AI/cli/internal/output"
 )
 
 func validAccessConfig() accessConfig {
-	price := 1_000
 	return accessConfig{
-		SchemaVersion: 1,
+		SchemaVersion: 2,
 		WorkKey:       "wrk_dagou_tap",
 		Region:        "cn",
+		APIBaseURL:    "https://api.viceme.cn",
+		WebBaseURL:    "https://viceme.cn",
 		DisplayName:   "Dagou Tap",
-		PriceCents:    &price,
 		Features: map[string]accessFeatureConfig{
-			"dingdong": {Title: "叮咚鸡", Policy: accessFeaturePolicy{Type: "FOLLOW_OWNER"}},
-			"emperor":  {Title: "帝皇", Policy: accessFeaturePolicy{Type: "WORK_ENTITLEMENT"}},
+			"danmaku": {Title: "弹幕", Policy: accessFeaturePolicy{Type: "PUBLIC"}},
 		},
 		Status:        "ACTIVE",
 		ConfigVersion: 1,
 	}
 }
 
-func TestAccessConfigSupportsFollowAndPurchase(t *testing.T) {
+func TestAccessConfigSupportsOnlyPublicFeatures(t *testing.T) {
 	config := validAccessConfig()
 	if err := validateAccessConfig(config); err != nil {
 		t.Fatalf("validateAccessConfig() error = %v", err)
 	}
 	request := config.applyRequest()
-	if len(request.Features) != 2 || request.Features[0].FeatureKey != "dingdong" || request.Features[1].FeatureKey != "emperor" {
+	if len(request.Features) != 1 || request.Features[0].FeatureKey != "danmaku" || request.Features[0].Policy.Type != "PUBLIC" {
 		t.Fatalf("features are not stable and sorted: %#v", request.Features)
 	}
 }
 
-func TestAccessConfigRejectsPurchaseWithoutPrice(t *testing.T) {
+func TestAccessConfigRejectsNonPublicPolicy(t *testing.T) {
 	config := validAccessConfig()
-	config.PriceCents = nil
-	err := validateAccessConfig(config)
-	if err == nil {
-		t.Fatal("validateAccessConfig() error = nil, want WORK_PRICE_REQUIRED")
-	}
-	cliError, ok := err.(*output.Error)
-	if !ok || cliError.Subtype != "WORK_PRICE_REQUIRED" {
-		t.Fatalf("validateAccessConfig() error = %#v", err)
-	}
-}
-
-func TestAccessConfigRejectsReservedSubscriptionPolicy(t *testing.T) {
-	config := validAccessConfig()
-	config.Features["emperor"] = accessFeatureConfig{
-		Title:  "帝皇",
-		Policy: accessFeaturePolicy{Type: "ACTIVE_CREATOR_SUBSCRIPTION"},
+	config.Features["danmaku"] = accessFeatureConfig{
+		Title:  "弹幕",
+		Policy: accessFeaturePolicy{Type: "FOLLOW_OWNER"},
 	}
 	err := validateAccessConfig(config)
 	if err == nil {
@@ -63,52 +58,106 @@ func TestAccessConfigRejectsReservedSubscriptionPolicy(t *testing.T) {
 	}
 }
 
-func TestParseAccessFeatureSpecUsesKeyAsDefaultTitle(t *testing.T) {
-	key, title, err := parseAccessFeatureSpec("premium")
+func TestAccessInitCreatesAndActivatesPublicDanmaku(t *testing.T) {
+	t.Parallel()
+	requests := make(chan string, 2)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		requests <- request.Method + " " + request.URL.Path
+		writer.Header().Set("Content-Type", "application/json")
+		switch {
+		case request.Method == http.MethodPost && request.URL.Path == "/v1/cli/sdk-works":
+			_, _ = io.WriteString(writer, `{"workKey":"wrk_public_danmaku","displayName":"Demo","status":"DRAFT","configVersion":1,"features":[],"capabilities":[],"createdAt":"2026-08-25T00:00:00Z","updatedAt":"2026-08-25T00:00:00Z"}`)
+		case request.Method == http.MethodPut && request.URL.Path == "/v1/cli/sdk-works/wrk_public_danmaku":
+			var body api.ApplySdkWorkRequest
+			if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+				t.Fatal(err)
+			}
+			if body.ExpectedConfigVersion != 1 || body.Status != "ACTIVE" || len(body.Features) != 1 || body.Features[0].FeatureKey != "danmaku" || body.Features[0].Policy.Type != "PUBLIC" {
+				t.Fatalf("unexpected apply request: %#v", body)
+			}
+			_, _ = io.WriteString(writer, `{"workKey":"wrk_public_danmaku","displayName":"Demo","status":"ACTIVE","configVersion":2,"features":[{"featureKey":"danmaku","title":"弹幕","policy":{"type":"PUBLIC"},"status":"ACTIVE"}],"capabilities":["danmaku"],"createdAt":"2026-08-25T00:00:00Z","updatedAt":"2026-08-25T00:00:01Z"}`)
+		default:
+			http.NotFound(writer, request)
+		}
+	}))
+	defer server.Close()
+
+	configPath := filepath.Join(t.TempDir(), "access.yaml")
+	result, err := executeCreatorAppCommand(t, server.URL, "access", "init", "--config", configPath, "--name", "Demo", "--danmaku")
 	if err != nil {
-		t.Fatalf("parseAccessFeatureSpec() error = %v", err)
+		t.Fatalf("access init failed: %v", err)
 	}
-	if key != "premium" || title != "premium" {
-		t.Fatalf("parseAccessFeatureSpec() = %q, %q", key, title)
+	if first, second := <-requests, <-requests; first != "POST /v1/cli/sdk-works" || second != "PUT /v1/cli/sdk-works/wrk_public_danmaku" {
+		t.Fatalf("unexpected requests: %q, %q", first, second)
+	}
+	if !strings.Contains(result, `"workKey": "wrk_public_danmaku"`) && !strings.Contains(result, `"workKey":"wrk_public_danmaku"`) {
+		t.Fatalf("result omitted work key: %s", result)
+	}
+	if !strings.Contains(result, "/viceme-sdk/v1/viceme.min.js") || !strings.Contains(result, `data-viceme-work=\"wrk_public_danmaku\"`) {
+		t.Fatalf("result omitted hosted embed snippet: %s", result)
+	}
+	config, err := readAccessConfig(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if config.ConfigVersion != 2 || config.APIBaseURL != server.URL || config.WebBaseURL == "" {
+		t.Fatalf("unexpected persisted authority: %#v", config)
 	}
 }
 
-func TestParseAccessFeatureSpecAcceptsLocalizedTitle(t *testing.T) {
-	key, title, err := parseAccessFeatureSpec("premium=付费内容")
-	if err != nil {
-		t.Fatalf("parseAccessFeatureSpec() error = %v", err)
+func TestAccessInitKeepsRecoverableConfigWhenFirstApplyFails(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		if request.Method == http.MethodPost && request.URL.Path == "/v1/cli/sdk-works" {
+			_, _ = io.WriteString(writer, `{"workKey":"wrk_recoverable","displayName":"Demo","status":"DRAFT","configVersion":7,"features":[],"capabilities":[],"createdAt":"2026-08-25T00:00:00Z","updatedAt":"2026-08-25T00:00:00Z"}`)
+			return
+		}
+		writer.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = io.WriteString(writer, `{"statusCode":503,"code":"UPSTREAM_UNAVAILABLE","message":"retry later"}`)
+	}))
+	defer server.Close()
+
+	configPath := filepath.Join(t.TempDir(), "access.yaml")
+	if _, err := executeCreatorAppCommand(t, server.URL, "access", "init", "--config", configPath, "--name", "Demo", "--danmaku"); err == nil {
+		t.Fatal("access init succeeded despite failed first apply")
 	}
-	if key != "premium" || title != "付费内容" {
-		t.Fatalf("parseAccessFeatureSpec() = %q, %q", key, title)
+	local, err := readAccessConfig(configPath)
+	if err != nil {
+		t.Fatalf("recoverable config was not retained: %v", err)
+	}
+	if local.WorkKey != "wrk_recoverable" || local.ConfigVersion != 7 || local.Features[danmakuFeatureKey].Policy.Type != "PUBLIC" {
+		t.Fatalf("recoverable config lost created Work state: %#v", local)
 	}
 }
 
-func TestBuildQuickAccessFeaturesAssignsPolicies(t *testing.T) {
-	features, err := buildQuickAccessFeatures(
-		[]string{"dingdong=叮咚鸡"},
-		[]string{"emperor=帝皇"},
-	)
-	if err != nil {
-		t.Fatalf("buildQuickAccessFeatures() error = %v", err)
-	}
-	if features["dingdong"].Policy.Type != "FOLLOW_OWNER" {
-		t.Fatalf("dingdong policy = %q", features["dingdong"].Policy.Type)
-	}
-	if features["emperor"].Policy.Type != "WORK_ENTITLEMENT" {
-		t.Fatalf("emperor policy = %q", features["emperor"].Policy.Type)
-	}
-}
+func TestAccessApplyConflictLeavesLocalConfigByteIdentical(t *testing.T) {
+	t.Parallel()
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		writer.Header().Set("Content-Type", "application/json")
+		writer.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(writer, `{"statusCode":409,"code":"CONFIG_VERSION_CONFLICT","message":"inspect and retry"}`)
+	}))
+	defer server.Close()
 
-func TestBuildQuickAccessFeaturesRejectsDuplicateKeys(t *testing.T) {
-	_, err := buildQuickAccessFeatures(
-		[]string{"premium"},
-		[]string{"premium"},
-	)
-	if err == nil {
-		t.Fatal("buildQuickAccessFeatures() error = nil, want duplicate")
+	configPath := filepath.Join(t.TempDir(), "access.yaml")
+	local := validAccessConfig()
+	local.APIBaseURL = server.URL
+	if err := writeAccessConfig(configPath, local); err != nil {
+		t.Fatal(err)
 	}
-	cliError, ok := err.(*output.Error)
-	if !ok || cliError.Subtype != "ACCESS_FEATURE_DUPLICATE" {
-		t.Fatalf("buildQuickAccessFeatures() error = %#v", err)
+	before, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := executeCreatorAppCommand(t, server.URL, "access", "apply", "--config", configPath); err == nil {
+		t.Fatal("access apply succeeded despite config version conflict")
+	}
+	after, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !bytes.Equal(before, after) {
+		t.Fatalf("conflict mutated local config:\nbefore=%s\nafter=%s", before, after)
 	}
 }

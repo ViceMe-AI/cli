@@ -58,7 +58,8 @@ func newCreatorAppListCommand(runtime *Runtime) *cobra.Command {
 }
 
 func newCreatorAppShowCommand(runtime *Runtime) *cobra.Command {
-	return &cobra.Command{
+	var workKey string
+	command := &cobra.Command{
 		Use:   "show <app-id>",
 		Short: "Show a Creator App with its embed snippet",
 		Args:  cobra.ExactArgs(1),
@@ -69,19 +70,40 @@ func newCreatorAppShowCommand(runtime *Runtime) *cobra.Command {
 			}
 			for _, app := range response.Items {
 				if app.ID == args[0] {
-					webBase := strings.TrimRight(runtime.profile.ResolvedWebBaseURL(), "/")
-					if webBase == "" {
-						return output.Validation("PROFILE_WEB_BASE_URL_REQUIRED", "the selected Profile has no Web address; configure it with `viceme profile add --web-base-url`")
+					authority, err := runtime.resolveProfileAuthority()
+					if err != nil {
+						return err
 					}
-					return runtime.success(map[string]any{
+					result := map[string]any{
 						"app":          creatorAppJSON(app),
-						"embedSnippet": buildTipEmbedSnippet(webBase, app.ID, "zh-CN"),
-					})
+						"embedSnippet": buildTipEmbedSnippet(authority.WebBaseURL, app.ID, "zh-CN"),
+					}
+					workKey = strings.TrimSpace(workKey)
+					if workKey != "" {
+						if !accessWorkKeyPattern.MatchString(workKey) {
+							return output.Validation("WORK_KEY_INVALID", "--work-key must be a public wrk_ key")
+						}
+						work, err := runtime.client().GetSdkWork(command.Context(), workKey)
+						if err != nil {
+							return err
+						}
+						if work.Status != "ACTIVE" || !stringSliceContains(work.Capabilities, danmakuFeatureKey) {
+							return output.Policy("DANMAKU_WORK_NOT_ACTIVE", "the selected Work does not have an active public danmaku capability").
+								WithHint("run 'viceme access inspect' and reconcile the Work before generating the combined embed")
+						}
+						result["workKey"] = work.WorkKey
+						result["engagementEmbedSnippet"] = buildEngagementEmbedSnippet(
+							authority.WebBaseURL, work.WorkKey, app.ID, string(authority.Region), "zh-CN",
+						)
+					}
+					return runtime.success(result)
 				}
 			}
 			return output.Validation("CREATOR_APP_NOT_FOUND", fmt.Sprintf("Creator App %q was not found in the authenticated account", args[0]))
 		},
 	}
+	command.Flags().StringVar(&workKey, "work-key", "", "active public danmaku Work to include in a combined engagement embed")
+	return command
 }
 
 func newCreatorAppDomainCommand(runtime *Runtime) *cobra.Command {
@@ -147,5 +169,12 @@ func buildTipEmbedSnippet(webBaseURL, appID, locale string) string {
 	return fmt.Sprintf(
 		`<script async src="%s/widget/tip-embed.js" data-creator-app-id="%s" data-locale="%s"></script>`,
 		webBaseURL, appID, locale,
+	)
+}
+
+func buildEngagementEmbedSnippet(webBaseURL, workKey, appID, region, locale string) string {
+	return fmt.Sprintf(
+		`<script defer src="%s/widget/engagement-embed.js" data-viceme-work="%s" data-creator-app-id="%s" data-viceme-region="%s" data-viceme-target="body" data-viceme-theme="auto" data-locale="%s"></script>`,
+		strings.TrimRight(webBaseURL, "/"), workKey, appID, region, locale,
 	)
 }

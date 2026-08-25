@@ -65,7 +65,7 @@ func TestCustomEndpointProfilePersistsRoutesAndRemovesScopedCredential(t *testin
 
 	endpoint := server.URL + "/api/"
 	webEndpoint := server.URL + "/web/"
-	if exit, envelope := run("profile", "add", "--name", "shop-dev", "--api-base-url", endpoint, "--web-base-url", webEndpoint, "--use"); exit != 0 || envelope["ok"] != true {
+	if exit, envelope := run("profile", "add", "--name", "shop-dev", "--api-base-url", endpoint, "--web-base-url", webEndpoint, "--market-region", "cn", "--use"); exit != 0 || envelope["ok"] != true {
 		t.Fatalf("could not add custom endpoint profile: exit=%d result=%#v", exit, envelope)
 	}
 	configured, err := config.LoadOrDefault(configDir)
@@ -76,7 +76,7 @@ func TestCustomEndpointProfilePersistsRoutesAndRemovesScopedCredential(t *testin
 	if err != nil {
 		t.Fatal(err)
 	}
-	if profile.APIBaseURL != server.URL+"/api" || profile.WebBaseURL != server.URL+"/web" || configured.CurrentProfile != profile.Name {
+	if profile.APIBaseURL != server.URL+"/api" || profile.WebBaseURL != server.URL+"/web" || profile.MarketRegion != config.RegionCN || configured.CurrentProfile != profile.Name {
 		t.Fatalf("custom profile was not persisted canonically: %#v", configured)
 	}
 	scope, err := credentialScopeForAPIBase(profile.ResolvedAPIBaseURL())
@@ -103,7 +103,7 @@ func TestCustomEndpointProfilePersistsRoutesAndRemovesScopedCredential(t *testin
 			t.Fatalf("profile list returned unexpected data: %#v", envelope)
 		}
 		shopDev, ok := items[1].(map[string]any)
-		if !ok || shopDev["apiBaseUrl"] != server.URL+"/api" || shopDev["webBaseUrl"] != server.URL+"/web" || shopDev["authenticated"] != true {
+		if !ok || shopDev["apiBaseUrl"] != server.URL+"/api" || shopDev["webBaseUrl"] != server.URL+"/web" || shopDev["marketRegion"] != "cn" || shopDev["authenticated"] != true {
 			t.Fatalf("profile list hid endpoint or used the wrong credential scope: %#v", items)
 		}
 	}

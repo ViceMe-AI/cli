@@ -10,21 +10,27 @@ import (
 	"strings"
 
 	"github.com/ViceMe-AI/cli/internal/api"
+	"github.com/ViceMe-AI/cli/internal/config"
 	"github.com/ViceMe-AI/cli/internal/output"
 	"github.com/spf13/cobra"
 	"gopkg.in/yaml.v3"
 )
 
-const defaultAccessConfigPath = ".viceme/access.yaml"
+const (
+	accessConfigSchemaVersion = 2
+	defaultAccessConfigPath   = ".viceme/access.yaml"
+	danmakuFeatureKey         = "danmaku"
+)
 
-var accessFeatureKeyPattern = regexp.MustCompile(`^[a-z][a-z0-9_-]{1,63}$`)
+var accessWorkKeyPattern = regexp.MustCompile(`^wrk_[A-Za-z0-9_-]{4,124}$`)
 
 type accessConfig struct {
 	SchemaVersion int                            `yaml:"schemaVersion"`
+	APIBaseURL    string                         `yaml:"apiBaseUrl"`
+	WebBaseURL    string                         `yaml:"webBaseUrl"`
 	WorkKey       string                         `yaml:"workKey"`
 	Region        string                         `yaml:"region"`
 	DisplayName   string                         `yaml:"displayName"`
-	PriceCents    *int                           `yaml:"priceCents"`
 	Features      map[string]accessFeatureConfig `yaml:"features"`
 	Status        string                         `yaml:"status"`
 	ConfigVersion int                            `yaml:"configVersion"`
@@ -40,8 +46,14 @@ type accessFeaturePolicy struct {
 	Type string `yaml:"type"`
 }
 
+type profileAuthority struct {
+	APIBaseURL string
+	WebBaseURL string
+	Region     config.Region
+}
+
 func newAccessCommand(runtime *Runtime) *cobra.Command {
-	command := &cobra.Command{Use: "access", Short: "Configure website access"}
+	command := &cobra.Command{Use: "access", Short: "Configure hosted website capabilities"}
 	command.AddCommand(newAccessInitCommand(runtime))
 	command.AddCommand(newAccessInspectCommand(runtime))
 	command.AddCommand(newAccessApplyCommand(runtime))
@@ -51,24 +63,22 @@ func newAccessCommand(runtime *Runtime) *cobra.Command {
 func newAccessInitCommand(runtime *Runtime) *cobra.Command {
 	var filename string
 	var displayName string
-	var websitePath string
-	var priceCents int
-	var followFeatures []string
-	var purchaseFeatures []string
+	var danmaku bool
 	command := &cobra.Command{
 		Use:   "init",
-		Short: "Configure access for an already published creator website",
+		Short: "Create and activate a hosted danmaku Work",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			binding, _, err := requirePublishedWebsiteBinding(websitePath)
+			authority, err := runtime.resolveProfileAuthority()
 			if err != nil {
 				return err
 			}
-			if binding.Region != string(runtime.region) {
-				return output.Validation("WEBSITE_REGION_MISMATCH", "website binding region does not match the active CLI profile")
+			displayName = strings.TrimSpace(displayName)
+			if displayName == "" {
+				return output.Validation("ACCESS_NAME_REQUIRED", "--name is required")
 			}
-			if strings.TrimSpace(displayName) == "" {
-				displayName = binding.DisplayName
+			if !danmaku {
+				return output.Validation("ACCESS_DANMAKU_REQUIRED", "--danmaku is required")
 			}
 			if _, err := os.Stat(filename); err == nil {
 				return output.Validation("ACCESS_CONFIG_EXISTS", "access config already exists").WithHint("use 'viceme access inspect' or choose another --config path")
@@ -78,123 +88,73 @@ func newAccessInitCommand(runtime *Runtime) *cobra.Command {
 			if err := os.MkdirAll(filepath.Dir(filename), 0o755); err != nil {
 				return output.Internal("ACCESS_CONFIG_DIRECTORY_FAILED", "could not create access config directory", err)
 			}
-			features, err := buildQuickAccessFeatures(
-				followFeatures,
-				purchaseFeatures,
-			)
+
+			work, err := runtime.client().CreateSdkWork(command.Context(), api.CreateSdkWorkRequest{DisplayName: displayName})
 			if err != nil {
 				return err
 			}
-			purchaseRequested := len(purchaseFeatures) > 0
-			if purchaseRequested && priceCents <= 0 {
-				return output.Validation("WORK_PRICE_REQUIRED", "purchase features require --price-minor greater than zero")
-			}
-			work, err := runtime.client().GetSdkWork(command.Context(), binding.WorkKey)
-			if err != nil {
-				return err
-			}
-			config := accessConfig{
-				SchemaVersion: 1,
-				WorkKey:       binding.WorkKey,
-				Region:        string(runtime.region),
-				DisplayName:   strings.TrimSpace(displayName),
-				Features:      features,
-				Status:        "DRAFT",
+			local := accessConfig{
+				SchemaVersion: accessConfigSchemaVersion,
+				APIBaseURL:    authority.APIBaseURL,
+				WebBaseURL:    authority.WebBaseURL,
+				WorkKey:       work.WorkKey,
+				Region:        string(authority.Region),
+				DisplayName:   displayName,
+				Features: map[string]accessFeatureConfig{
+					danmakuFeatureKey: {
+						Title:  "弹幕",
+						Policy: accessFeaturePolicy{Type: "PUBLIC"},
+						Status: "ACTIVE",
+					},
+				},
+				Status:        "ACTIVE",
 				ConfigVersion: work.ConfigVersion,
 			}
-			if purchaseRequested {
-				config.PriceCents = &priceCents
-			}
-			if len(features) > 0 {
-				config.Status = "ACTIVE"
-			}
-			if err := validateAccessConfig(config); err != nil {
+			if err := validateAccessConfig(local); err != nil {
 				return err
 			}
-			if err := writeAccessConfig(filename, config); err != nil {
-				return output.Internal("ACCESS_CONFIG_WRITE_FAILED", "published work was found but the local access config could not be written", err).WithDetails(map[string]any{"workKey": work.WorkKey})
+			if err := writeAccessConfig(filename, local); err != nil {
+				return output.Internal("ACCESS_CONFIG_WRITE_FAILED", "SDK Work was created but the local access config could not be written", err).
+					WithDetails(map[string]any{"workKey": work.WorkKey, "configVersion": work.ConfigVersion})
 			}
-			if len(config.Features) > 0 {
-				work, err = runtime.client().ApplySdkWork(command.Context(), config.WorkKey, config.applyRequest())
-				if err != nil {
-					return err
-				}
-				config.ConfigVersion = work.ConfigVersion
-				if err := writeAccessConfigReplacing(filename, config); err != nil {
-					return output.Internal("ACCESS_CONFIG_WRITE_FAILED", "initial remote config was applied but configVersion could not be updated locally", err).WithDetails(map[string]any{"workKey": work.WorkKey, "configVersion": work.ConfigVersion})
-				}
+
+			work, err = runtime.client().ApplySdkWork(command.Context(), local.WorkKey, local.applyRequest())
+			if err != nil {
+				return err
 			}
-			return runtime.business(map[string]any{"work": work, "configPath": filename})
+			local.ConfigVersion = work.ConfigVersion
+			if err := writeAccessConfigReplacing(filename, local); err != nil {
+				return output.Internal("ACCESS_CONFIG_WRITE_FAILED", "initial remote config was applied but configVersion could not be updated locally", err).
+					WithDetails(map[string]any{"workKey": work.WorkKey, "configVersion": work.ConfigVersion})
+			}
+			return runtime.business(accessCommandResult(local, work, filename))
 		},
 	}
 	command.Flags().StringVar(&filename, "config", defaultAccessConfigPath, "access config path")
-	command.Flags().StringVar(&websitePath, "website", ".", "published website source directory")
 	command.Flags().StringVar(&displayName, "name", "", "website display name")
-	command.Flags().IntVar(&priceCents, "price-minor", 0, "work price in fen when purchase access is enabled")
-	command.Flags().StringArrayVar(&followFeatures, "follow", nil, "activate FOLLOW_OWNER feature as key or key=title (repeatable)")
-	command.Flags().StringArrayVar(&purchaseFeatures, "purchase", nil, "activate WORK_ENTITLEMENT feature as key or key=title (repeatable)")
+	command.Flags().BoolVar(&danmaku, "danmaku", false, "activate the public hosted danmaku capability")
 	return command
-}
-
-func buildQuickAccessFeatures(follow, purchase []string) (map[string]accessFeatureConfig, error) {
-	features := make(map[string]accessFeatureConfig, len(follow)+len(purchase))
-	groups := []struct {
-		values []string
-		policy string
-	}{
-		{values: follow, policy: "FOLLOW_OWNER"},
-		{values: purchase, policy: "WORK_ENTITLEMENT"},
-	}
-	for _, group := range groups {
-		for _, value := range group.values {
-			key, title, err := parseAccessFeatureSpec(value)
-			if err != nil {
-				return nil, err
-			}
-			if _, exists := features[key]; exists {
-				return nil, output.Validation("ACCESS_FEATURE_DUPLICATE", fmt.Sprintf("feature %q is configured more than once", key))
-			}
-			features[key] = accessFeatureConfig{
-				Title:  title,
-				Policy: accessFeaturePolicy{Type: group.policy},
-			}
-		}
-	}
-	return features, nil
-}
-
-func parseAccessFeatureSpec(raw string) (string, string, error) {
-	parts := strings.SplitN(strings.TrimSpace(raw), "=", 2)
-	key := strings.TrimSpace(parts[0])
-	title := key
-	if len(parts) == 2 {
-		title = strings.TrimSpace(parts[1])
-	}
-	if !accessFeatureKeyPattern.MatchString(key) || title == "" {
-		return "", "", output.Validation("ACCESS_FEATURE_INVALID", "feature must use key or key=title")
-	}
-	return key, title, nil
 }
 
 func newAccessInspectCommand(runtime *Runtime) *cobra.Command {
 	var filename string
 	command := &cobra.Command{
 		Use:   "inspect",
-		Short: "Show the authoritative work binding and capabilities",
+		Short: "Show the local binding and authoritative remote Work",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			config, err := readAccessConfig(filename)
+			local, err := readAccessConfig(filename)
 			if err != nil {
 				return err
 			}
-			if config.Region != string(runtime.region) {
-				return output.Validation("ACCESS_REGION_MISMATCH", "access config region does not match the active CLI profile")
+			if err := runtime.requireAccessAuthority(local); err != nil {
+				return err
 			}
-			work, err := runtime.client().GetSdkWork(command.Context(), config.WorkKey)
+			work, err := runtime.client().GetSdkWork(command.Context(), local.WorkKey)
 			if err != nil {
 				return err
 			}
-			return runtime.business(map[string]any{"work": work, "configPath": filename})
+			return runtime.business(accessCommandResult(local, work, filename))
 		},
 	}
 	command.Flags().StringVar(&filename, "config", defaultAccessConfigPath, "access config path")
@@ -205,40 +165,111 @@ func newAccessApplyCommand(runtime *Runtime) *cobra.Command {
 	var filename string
 	command := &cobra.Command{
 		Use:   "apply",
-		Short: "Validate and apply the local access config",
+		Short: "Apply the local hosted danmaku config",
 		Args:  cobra.NoArgs,
 		RunE: func(command *cobra.Command, _ []string) error {
-			config, err := readAccessConfig(filename)
+			local, err := readAccessConfig(filename)
 			if err != nil {
 				return err
 			}
-			if config.Region != string(runtime.region) {
-				return output.Validation("ACCESS_REGION_MISMATCH", "access config region does not match the active CLI profile")
+			if err := runtime.requireAccessAuthority(local); err != nil {
+				return err
 			}
-			work, err := runtime.client().ApplySdkWork(command.Context(), config.WorkKey, config.applyRequest())
+			work, err := runtime.client().ApplySdkWork(command.Context(), local.WorkKey, local.applyRequest())
 			if err != nil {
 				return err
 			}
-			config.ConfigVersion = work.ConfigVersion
-			if err := writeAccessConfigReplacing(filename, config); err != nil {
-				return output.Internal("ACCESS_CONFIG_WRITE_FAILED", "remote config was applied but the local configVersion could not be updated", err).WithDetails(map[string]any{"workKey": work.WorkKey, "configVersion": work.ConfigVersion})
+			local.ConfigVersion = work.ConfigVersion
+			if err := writeAccessConfigReplacing(filename, local); err != nil {
+				return output.Internal("ACCESS_CONFIG_WRITE_FAILED", "remote config was applied but the local configVersion could not be updated", err).
+					WithDetails(map[string]any{"workKey": work.WorkKey, "configVersion": work.ConfigVersion})
 			}
-			return runtime.business(map[string]any{"work": work, "configPath": filename})
+			return runtime.business(accessCommandResult(local, work, filename))
 		},
 	}
 	command.Flags().StringVar(&filename, "config", defaultAccessConfigPath, "access config path")
 	return command
 }
 
-func (config accessConfig) applyRequest() api.ApplySdkWorkRequest {
-	keys := make([]string, 0, len(config.Features))
-	for key := range config.Features {
+func (runtime *Runtime) resolveProfileAuthority() (profileAuthority, error) {
+	if runtime.apiBaseURLFromEnv {
+		return profileAuthority{}, output.Policy(
+			"PROFILE_AUTHORITY_OVERRIDE_ACTIVE",
+			"website integration commands are disabled while VICEME_API_BASE_URL overrides the selected Profile",
+		).WithHint("unset VICEME_API_BASE_URL and use a Profile containing apiBaseUrl, webBaseUrl, and marketRegion")
+	}
+	apiBaseURL, err := config.NormalizeAPIBaseURL(runtime.apiBaseURL)
+	if err != nil {
+		return profileAuthority{}, output.Validation("PROFILE_API_BASE_URL_INVALID", err.Error())
+	}
+	webBaseURL, err := config.NormalizeWebBaseURL(runtime.profile.ResolvedWebBaseURL())
+	if err != nil {
+		return profileAuthority{}, output.Validation("PROFILE_WEB_BASE_URL_REQUIRED", "the selected Profile has no valid Web address")
+	}
+	marketRegion, err := runtime.profile.ResolvedMarketRegion()
+	if err != nil {
+		return profileAuthority{}, output.Validation("PROFILE_MARKET_REGION_REQUIRED", err.Error())
+	}
+	return profileAuthority{
+		APIBaseURL: apiBaseURL, WebBaseURL: webBaseURL, Region: marketRegion,
+	}, nil
+}
+
+func (runtime *Runtime) requireAccessAuthority(local accessConfig) error {
+	authority, err := runtime.resolveProfileAuthority()
+	if err != nil {
+		return err
+	}
+	if local.APIBaseURL != authority.APIBaseURL || local.WebBaseURL != authority.WebBaseURL ||
+		local.Region != string(authority.Region) {
+		return output.Policy(
+			"ACCESS_PROFILE_MISMATCH",
+			"access config belongs to a different Profile authority",
+		).WithHint("select the original Profile; never reuse a Work binding across API, Web, or market environments")
+	}
+	return nil
+}
+
+func accessCommandResult(local accessConfig, work api.SdkWork, filename string) map[string]any {
+	result := map[string]any{
+		"work":                work,
+		"workKey":             work.WorkKey,
+		"configPath":          filename,
+		"localConfigVersion":  local.ConfigVersion,
+		"remoteConfigVersion": work.ConfigVersion,
+	}
+	if work.Status == "ACTIVE" && stringSliceContains(work.Capabilities, danmakuFeatureKey) {
+		result["scriptUrl"] = strings.TrimRight(local.WebBaseURL, "/") + "/viceme-sdk/v1/viceme.min.js"
+		result["embedSnippet"] = buildDanmakuEmbedSnippet(local.WebBaseURL, local.WorkKey, local.Region)
+	}
+	return result
+}
+
+func buildDanmakuEmbedSnippet(webBaseURL, workKey, region string) string {
+	return fmt.Sprintf(
+		`<script defer src="%s/viceme-sdk/v1/viceme.min.js" data-viceme-work="%s" data-viceme-region="%s" data-viceme-features="danmaku" data-viceme-target="body" data-viceme-theme="auto"></script>`,
+		strings.TrimRight(webBaseURL, "/"), workKey, region,
+	)
+}
+
+func stringSliceContains(values []string, target string) bool {
+	for _, value := range values {
+		if value == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (local accessConfig) applyRequest() api.ApplySdkWorkRequest {
+	keys := make([]string, 0, len(local.Features))
+	for key := range local.Features {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
 	features := make([]api.SdkWorkFeatureConfig, 0, len(keys))
 	for _, key := range keys {
-		feature := config.Features[key]
+		feature := local.Features[key]
 		status := feature.Status
 		if status == "" {
 			status = "ACTIVE"
@@ -251,11 +282,10 @@ func (config accessConfig) applyRequest() api.ApplySdkWorkRequest {
 		})
 	}
 	return api.ApplySdkWorkRequest{
-		ExpectedConfigVersion: config.ConfigVersion,
-		DisplayName:           config.DisplayName,
-		PriceCents:            config.PriceCents,
+		ExpectedConfigVersion: local.ConfigVersion,
+		DisplayName:           local.DisplayName,
 		Features:              features,
-		Status:                config.Status,
+		Status:                local.Status,
 	}
 }
 
@@ -264,55 +294,52 @@ func readAccessConfig(filename string) (accessConfig, error) {
 	if err != nil {
 		return accessConfig{}, output.Validation("ACCESS_CONFIG_READ_FAILED", "could not read access config")
 	}
-	var config accessConfig
+	var local accessConfig
 	decoder := yaml.NewDecoder(strings.NewReader(string(data)))
 	decoder.KnownFields(true)
-	if err := decoder.Decode(&config); err != nil {
+	if err := decoder.Decode(&local); err != nil {
 		return accessConfig{}, output.Validation("ACCESS_CONFIG_INVALID", fmt.Sprintf("invalid access config: %v", err))
 	}
-	if err := validateAccessConfig(config); err != nil {
+	if err := validateAccessConfig(local); err != nil {
 		return accessConfig{}, err
 	}
-	return config, nil
+	return local, nil
 }
 
-func validateAccessConfig(config accessConfig) error {
-	if config.SchemaVersion != 1 || !regexp.MustCompile(`^wrk_[A-Za-z0-9_-]{4,124}$`).MatchString(config.WorkKey) || config.ConfigVersion < 1 {
+func validateAccessConfig(local accessConfig) error {
+	if local.SchemaVersion != accessConfigSchemaVersion ||
+		!accessWorkKeyPattern.MatchString(local.WorkKey) || local.ConfigVersion < 1 {
 		return output.Validation("ACCESS_CONFIG_INVALID", "schemaVersion, workKey, or configVersion is invalid")
 	}
-	if config.Region != "cn" && config.Region != "global" {
+	apiBaseURL, apiErr := config.NormalizeAPIBaseURL(local.APIBaseURL)
+	webBaseURL, webErr := config.NormalizeWebBaseURL(local.WebBaseURL)
+	if apiErr != nil || webErr != nil || apiBaseURL != local.APIBaseURL || webBaseURL != local.WebBaseURL {
+		return output.Validation("ACCESS_CONFIG_INVALID", "apiBaseUrl and webBaseUrl must be canonical Profile authorities")
+	}
+	if local.Region != "cn" && local.Region != "global" {
 		return output.Validation("ACCESS_CONFIG_INVALID", "region must be cn or global")
 	}
-	if strings.TrimSpace(config.DisplayName) == "" || (config.Status != "DRAFT" && config.Status != "ACTIVE" && config.Status != "DISABLED") {
+	if strings.TrimSpace(local.DisplayName) == "" || (local.Status != "DRAFT" && local.Status != "ACTIVE" && local.Status != "DISABLED") {
 		return output.Validation("ACCESS_CONFIG_INVALID", "displayName or status is invalid")
 	}
-	purchasePolicy := false
-	for key, feature := range config.Features {
-		if !accessFeatureKeyPattern.MatchString(key) || strings.TrimSpace(feature.Title) == "" {
-			return output.Validation("ACCESS_CONFIG_INVALID", "feature keys or titles are invalid")
-		}
-		switch feature.Policy.Type {
-		case "FOLLOW_OWNER":
-		case "WORK_ENTITLEMENT":
-			purchasePolicy = true
-		default:
-			return output.Validation("POLICY_TYPE_UNSUPPORTED", "feature policy is not supported in this CLI version")
-		}
-		if feature.Status != "" && feature.Status != "ACTIVE" && feature.Status != "DISABLED" {
-			return output.Validation("ACCESS_CONFIG_INVALID", "feature status must be ACTIVE or DISABLED")
-		}
+	if len(local.Features) != 1 {
+		return output.Validation("ACCESS_CONFIG_INVALID", "hosted danmaku config must contain exactly one feature")
 	}
-	if purchasePolicy && (config.PriceCents == nil || *config.PriceCents <= 0) {
-		return output.Validation("WORK_PRICE_REQUIRED", "purchase policies require a positive priceCents")
+	feature, exists := local.Features[danmakuFeatureKey]
+	if !exists || strings.TrimSpace(feature.Title) == "" {
+		return output.Validation("ACCESS_CONFIG_INVALID", "hosted danmaku config is missing the danmaku feature")
 	}
-	if !purchasePolicy && config.PriceCents != nil {
-		return output.Validation("ACCESS_CONFIG_INVALID", "priceCents requires a purchase policy")
+	if feature.Policy.Type != "PUBLIC" {
+		return output.Validation("POLICY_TYPE_UNSUPPORTED", "only the PUBLIC danmaku policy is supported")
+	}
+	if feature.Status != "" && feature.Status != "ACTIVE" && feature.Status != "DISABLED" {
+		return output.Validation("ACCESS_CONFIG_INVALID", "feature status must be ACTIVE or DISABLED")
 	}
 	return nil
 }
 
-func writeAccessConfig(filename string, config accessConfig) error {
-	data, err := yaml.Marshal(config)
+func writeAccessConfig(filename string, local accessConfig) error {
+	data, err := yaml.Marshal(local)
 	if err != nil {
 		return err
 	}
@@ -327,8 +354,8 @@ func writeAccessConfig(filename string, config accessConfig) error {
 	return file.Close()
 }
 
-func writeAccessConfigReplacing(filename string, config accessConfig) error {
-	data, err := yaml.Marshal(config)
+func writeAccessConfigReplacing(filename string, local accessConfig) error {
+	data, err := yaml.Marshal(local)
 	if err != nil {
 		return err
 	}

@@ -26,11 +26,12 @@ const (
 )
 
 type Profile struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	APIBaseURL string `json:"apiBaseUrl"`
-	WebBaseURL string `json:"webBaseUrl,omitempty"`
-	UserID     string `json:"userId,omitempty"`
+	ID           string `json:"id"`
+	Name         string `json:"name"`
+	APIBaseURL   string `json:"apiBaseUrl"`
+	WebBaseURL   string `json:"webBaseUrl,omitempty"`
+	MarketRegion Region `json:"marketRegion,omitempty"`
+	UserID       string `json:"userId,omitempty"`
 }
 
 type Config struct {
@@ -108,37 +109,37 @@ func NormalizeReleaseBaseURL(raw string) (string, error) {
 func normalizeBaseURL(raw, label string) (string, error) {
 	value := strings.TrimSpace(raw)
 	if value == "" {
-		return "", fmt.Errorf("API base URL cannot be empty")
+		return "", fmt.Errorf("%s cannot be empty", label)
 	}
 	if len(value) > 2048 {
-		return "", fmt.Errorf("API base URL is too long")
+		return "", fmt.Errorf("%s is too long", label)
 	}
 	parsed, err := url.Parse(value)
 	if err != nil || parsed.Hostname() == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" || parsed.Opaque != "" {
-		return "", fmt.Errorf("invalid API base URL")
+		return "", fmt.Errorf("invalid %s", label)
 	}
 	scheme := strings.ToLower(parsed.Scheme)
 	hostname := strings.ToLower(strings.TrimSuffix(parsed.Hostname(), "."))
 	if hostname == "" {
-		return "", fmt.Errorf("invalid API base URL")
+		return "", fmt.Errorf("invalid %s", label)
 	}
 	switch scheme {
 	case "https":
 	case "http":
 		address := net.ParseIP(hostname)
 		if hostname != "localhost" && (address == nil || !address.IsLoopback()) {
-			return "", fmt.Errorf("API base URL must use HTTPS; HTTP is allowed only for localhost or loopback development")
+			return "", fmt.Errorf("%s must use HTTPS; HTTP is allowed only for localhost or loopback development", label)
 		}
 	default:
-		return "", fmt.Errorf("API base URL must use HTTPS; HTTP is allowed only for localhost or loopback development")
+		return "", fmt.Errorf("%s must use HTTPS; HTTP is allowed only for localhost or loopback development", label)
 	}
 	for _, segment := range strings.Split(parsed.Path, "/") {
 		if segment == "." || segment == ".." {
-			return "", fmt.Errorf("API base URL path cannot contain dot segments")
+			return "", fmt.Errorf("%s path cannot contain dot segments", label)
 		}
 	}
 	if strings.Contains(parsed.Path, `\`) {
-		return "", fmt.Errorf("API base URL path cannot contain backslashes")
+		return "", fmt.Errorf("%s path cannot contain backslashes", label)
 	}
 	port := parsed.Port()
 	if (scheme == "https" && port == "443") || (scheme == "http" && port == "80") {
@@ -175,6 +176,10 @@ func (profile Profile) ResolvedWebBaseURL() string {
 	return ""
 }
 
+func (profile Profile) ResolvedMarketRegion() (Region, error) {
+	return ParseRegion(string(profile.MarketRegion))
+}
+
 func Default(region Region) Config {
 	if parsed, err := ParseRegion(string(region)); err == nil {
 		region = parsed
@@ -185,10 +190,11 @@ func Default(region Region) Config {
 		DistributionRegion: region,
 		CurrentProfile:     DefaultProfileName,
 		Profiles: []Profile{{
-			ID:         DefaultProfileName,
-			Name:       DefaultProfileName,
-			APIBaseURL: APIBaseURL(region),
-			WebBaseURL: WebBaseURL(region),
+			ID:           DefaultProfileName,
+			Name:         DefaultProfileName,
+			APIBaseURL:   APIBaseURL(region),
+			WebBaseURL:   WebBaseURL(region),
+			MarketRegion: region,
 		}},
 	}
 }
@@ -271,9 +277,15 @@ func (config *Config) AddProfile(name, apiBaseURL string) (*Profile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("create profile id: %w", err)
 	}
-	config.Profiles = append(config.Profiles, Profile{
-		ID: id, Name: name, APIBaseURL: normalizedAPIBaseURL,
-	})
+	profile := Profile{ID: id, Name: name, APIBaseURL: normalizedAPIBaseURL}
+	for _, region := range []Region{RegionCN, RegionGlobal} {
+		if normalizedAPIBaseURL == APIBaseURL(region) {
+			profile.WebBaseURL = WebBaseURL(region)
+			profile.MarketRegion = region
+			break
+		}
+	}
+	config.Profiles = append(config.Profiles, profile)
 	return &config.Profiles[len(config.Profiles)-1], nil
 }
 
@@ -287,6 +299,19 @@ func (config *Config) SetProfileWebBaseURL(name, webBaseURL string) error {
 		return err
 	}
 	config.Profiles[index].WebBaseURL = normalized
+	return nil
+}
+
+func (config *Config) SetProfileMarketRegion(name string, marketRegion Region) error {
+	index := config.FindProfileIndex(name)
+	if index < 0 {
+		return fmt.Errorf("profile %q not found", name)
+	}
+	parsed, err := ParseRegion(string(marketRegion))
+	if err != nil {
+		return err
+	}
+	config.Profiles[index].MarketRegion = parsed
 	return nil
 }
 
@@ -344,6 +369,21 @@ func load(filename string) (Config, error) {
 				if config.Profiles[index].Name == candidate.Name && config.Profiles[index].APIBaseURL == "" {
 					config.Profiles[index].APIBaseURL = APIBaseURL(candidate.Region)
 				}
+				if config.Profiles[index].Name == candidate.Name && config.Profiles[index].MarketRegion == "" {
+					config.Profiles[index].MarketRegion = candidate.Region
+				}
+			}
+		}
+	}
+	for index := range config.Profiles {
+		profile := &config.Profiles[index]
+		if profile.MarketRegion != "" {
+			continue
+		}
+		for _, region := range []Region{RegionCN, RegionGlobal} {
+			if profile.APIBaseURL == APIBaseURL(region) {
+				profile.MarketRegion = region
+				break
 			}
 		}
 	}
@@ -392,6 +432,13 @@ func validate(config *Config) error {
 			return fmt.Errorf("profile %q: %w", profile.Name, err)
 		}
 		profile.APIBaseURL = normalized
+		if profile.MarketRegion != "" {
+			marketRegion, err := ParseRegion(string(profile.MarketRegion))
+			if err != nil {
+				return fmt.Errorf("profile %q market: %w", profile.Name, err)
+			}
+			profile.MarketRegion = marketRegion
+		}
 		if profile.WebBaseURL != "" {
 			normalizedWeb, err := NormalizeWebBaseURL(profile.WebBaseURL)
 			if err != nil {

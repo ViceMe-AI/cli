@@ -151,6 +151,37 @@ func TestCreatorAppShowRendersEmbedSnippet(t *testing.T) {
 	}
 }
 
+func TestCreatorAppShowRendersAuthoritativeCombinedSnippet(t *testing.T) {
+	t.Parallel()
+	const appID = "11111111-1111-4111-8111-111111111111"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/v1/cli/creator-apps":
+			_, _ = w.Write([]byte(`{"items":[{"id":"` + appID + `","kind":"EXTERNAL","name":"Demo","domains":[{"domain":"shop.example.com","verified":true,"verificationToken":null}],"createdAt":"2026-08-18T00:00:00Z"}]}`))
+		case "/v1/cli/sdk-works/wrk_public_danmaku":
+			_, _ = w.Write([]byte(`{"workKey":"wrk_public_danmaku","displayName":"Demo","status":"ACTIVE","configVersion":2,"features":[{"featureKey":"danmaku","title":"弹幕","policy":{"type":"PUBLIC"},"status":"ACTIVE"}],"capabilities":["danmaku"],"createdAt":"2026-08-25T00:00:00Z","updatedAt":"2026-08-25T00:00:01Z"}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	output, err := executeCreatorAppCommand(t, server.URL, "creator-app", "show", appID, "--work-key", "wrk_public_danmaku")
+	if err != nil {
+		t.Fatalf("show failed: %v", err)
+	}
+	for _, required := range []string{
+		"/widget/engagement-embed.js",
+		`data-viceme-work=\"wrk_public_danmaku\"`,
+		`data-creator-app-id=\"` + appID + `\"`,
+	} {
+		if !strings.Contains(output, required) {
+			t.Fatalf("combined snippet omitted %q: %s", required, output)
+		}
+	}
+}
+
 func TestCreatorAppList(t *testing.T) {
 	t.Parallel()
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

@@ -15,6 +15,7 @@ type profileListItem struct {
 	Name          string `json:"name"`
 	APIBaseURL    string `json:"apiBaseUrl"`
 	WebBaseURL    string `json:"webBaseUrl"`
+	MarketRegion  string `json:"marketRegion"`
 	Active        bool   `json:"active"`
 	UserID        string `json:"userId,omitempty"`
 	Authenticated bool   `json:"authenticated"`
@@ -54,9 +55,10 @@ func newProfileListCommand(runtime *Runtime) *cobra.Command {
 				}
 				items = append(items, profileListItem{
 					Name: profile.Name, APIBaseURL: profile.ResolvedAPIBaseURL(),
-					WebBaseURL: profile.ResolvedWebBaseURL(),
-					Active:     profile.Name == runtime.config.CurrentProfile,
-					UserID:     userID, Authenticated: status.Authenticated,
+					WebBaseURL:   profile.ResolvedWebBaseURL(),
+					MarketRegion: string(profile.MarketRegion),
+					Active:       profile.Name == runtime.config.CurrentProfile,
+					UserID:       userID, Authenticated: status.Authenticated,
 				})
 			}
 			return runtime.business(items)
@@ -68,6 +70,7 @@ func newProfileAddCommand(runtime *Runtime) *cobra.Command {
 	var name string
 	var apiBaseURL string
 	var webBaseURL string
+	var marketRegion string
 	var use bool
 	command := &cobra.Command{
 		Use: "add", Short: "Add a ViceMe API profile", Args: cobra.NoArgs,
@@ -76,10 +79,28 @@ func newProfileAddCommand(runtime *Runtime) *cobra.Command {
 			if err != nil {
 				return output.Validation("PROFILE_INVALID", err.Error())
 			}
-			if strings.TrimSpace(webBaseURL) == "" &&
-				normalizedAPIBaseURL != config.APIBaseURL(config.RegionCN) &&
-				normalizedAPIBaseURL != config.APIBaseURL(config.RegionGlobal) {
+			officialRegion := config.Region("")
+			for _, region := range []config.Region{config.RegionCN, config.RegionGlobal} {
+				if normalizedAPIBaseURL == config.APIBaseURL(region) {
+					officialRegion = region
+					break
+				}
+			}
+			if strings.TrimSpace(webBaseURL) == "" && officialRegion == "" {
 				return output.Validation("PROFILE_WEB_BASE_URL_REQUIRED", "custom API profiles require a matching --web-base-url")
+			}
+			if strings.TrimSpace(marketRegion) == "" && officialRegion == "" {
+				return output.Validation("PROFILE_MARKET_REGION_REQUIRED", "custom API profiles require --market-region cn or global")
+			}
+			resolvedMarketRegion := officialRegion
+			if strings.TrimSpace(marketRegion) != "" {
+				resolvedMarketRegion, err = config.ParseRegion(marketRegion)
+				if err != nil {
+					return output.Validation("PROFILE_INVALID", err.Error())
+				}
+				if officialRegion != "" && resolvedMarketRegion != officialRegion {
+					return output.Validation("PROFILE_INVALID", "official API profiles must use the matching market region")
+				}
 			}
 			profile, err := runtime.config.AddProfile(name, normalizedAPIBaseURL)
 			if err != nil {
@@ -89,6 +110,9 @@ func newProfileAddCommand(runtime *Runtime) *cobra.Command {
 				if err := runtime.config.SetProfileWebBaseURL(profile.Name, webBaseURL); err != nil {
 					return output.Validation("PROFILE_INVALID", err.Error())
 				}
+			}
+			if err := runtime.config.SetProfileMarketRegion(profile.Name, resolvedMarketRegion); err != nil {
+				return output.Validation("PROFILE_INVALID", err.Error())
 			}
 			if use {
 				runtime.config.PreviousProfile = runtime.config.CurrentProfile
@@ -104,13 +128,15 @@ func newProfileAddCommand(runtime *Runtime) *cobra.Command {
 			return runtime.business(map[string]any{
 				"name":       profile.Name,
 				"apiBaseUrl": profile.ResolvedAPIBaseURL(), "webBaseUrl": profile.ResolvedWebBaseURL(),
-				"active": use, "config": result,
+				"marketRegion": profile.MarketRegion,
+				"active":       use, "config": result,
 			})
 		},
 	}
 	command.Flags().StringVar(&name, "name", "", "profile name")
 	command.Flags().StringVar(&apiBaseURL, "api-base-url", "", "API base URL for this profile")
 	command.Flags().StringVar(&webBaseURL, "web-base-url", "", "matching Web base URL for this profile")
+	command.Flags().StringVar(&marketRegion, "market-region", "", "product market region: cn or global")
 	command.Flags().BoolVar(&use, "use", false, "switch to this profile")
 	_ = command.MarkFlagRequired("name")
 	_ = command.MarkFlagRequired("api-base-url")
@@ -129,7 +155,8 @@ func newProfileUseCommand(runtime *Runtime) *cobra.Command {
 				return runtime.business(map[string]any{
 					"name":       profile.Name,
 					"apiBaseUrl": profile.ResolvedAPIBaseURL(), "webBaseUrl": profile.ResolvedWebBaseURL(),
-					"active": true, "unchanged": true,
+					"marketRegion": profile.MarketRegion,
+					"active":       true, "unchanged": true,
 				})
 			}
 			runtime.config.PreviousProfile = runtime.config.CurrentProfile
@@ -142,7 +169,8 @@ func newProfileUseCommand(runtime *Runtime) *cobra.Command {
 			}
 			return runtime.business(map[string]any{
 				"name":       profile.Name,
-				"apiBaseUrl": profile.ResolvedAPIBaseURL(), "webBaseUrl": profile.ResolvedWebBaseURL(), "active": true,
+				"apiBaseUrl": profile.ResolvedAPIBaseURL(), "webBaseUrl": profile.ResolvedWebBaseURL(),
+				"marketRegion": profile.MarketRegion, "active": true,
 			})
 		},
 	}
