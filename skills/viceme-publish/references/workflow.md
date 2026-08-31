@@ -4,6 +4,10 @@
 
 所有命令在 stdout 输出一个 JSON envelope，进度写入 stderr。
 
+## 开放赞赏发布预检
+
+原始请求同时包含赞赏，且接入流程尚未完成精确 SDK 发布预检时，必须先加载 `$viceme-engagement` 的仅赞赏分支。预检必须早于首次 `skill publish` 以及任何 Listing、Publication、Work、SDK access 或宿主页写入；失败就停止，不创建发布状态。若该分支已完成预检并因缺少合格 Work 回到这里，不得重复预检。Skill 公开发布后，再返回同一分支对新 Work 完成接入。
+
 ## 固定发布主线
 
 可下载 Skill 发布严格沿以下主线连续执行，不建立任务列表，也不并行推进不同阶段：

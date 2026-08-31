@@ -2,7 +2,9 @@
 
 ## Publish 交接
 
-本 Skill 只接受 `$viceme-publish` 已确认的结果：公开 `workKey`、关注或付费功能键，以及对应标题和服务端价格。缺少任一平台配置时交回 publish；不要创建本地访问配置，也不要运行 Merchant、登录或创作者入驻命令。
+本 Skill 只接受 `$viceme-publish` 已确认的结果：公开 `keys.test`、`keys.live`、关注或付费功能键，以及对应标题和服务端价格。SDK access API 不返回顶层单一 `workKey`；生产宿主把 `keys.live` 作为 SDK 的 `workKey`，`keys.test` 只用于隔离测试。
+
+publish 必须已经在写后读取中确认两个 key 均存在且未轮换、hosted `danmaku`/`tip` features 完整保留、`accessFeatures` 符合用户确认值，并记录最新 `configVersion`。缺少任一平台配置时交回 publish；不要创建本地访问配置，也不要运行登录、Merchant、创作者入驻或平台配置命令。
 
 关注和付费规则由 Shop 服务端持有：
 
@@ -11,11 +13,13 @@
 
 ## 浏览器 SDK
 
+部署页面使用 publish 返回的 `keys.live`。不要把 `keys.test`、Work UUID 或 Product ID 放进生产客户端：
+
 ```ts
 import { createViceMe } from "@viceme-ai/sdk";
 
 const viceme = createViceMe({
-  workKey: "wrk_example",
+  workKey: "wrk_live_...",
   region: "cn",
 });
 
@@ -56,7 +60,7 @@ async function handleMemberContentClick() {
 匿名访问 → 登录 → 重新检查 → 明确关注 → 重新检查 → 解锁
 ```
 
-登录不会自动关注。宿主只调用 `access.require()`，不调用关注写接口。关注层可以展示头像、名称、已发布作品数和截断简介；不展示最近作品封面，也不保留封面容器或图片占位。
+登录不会自动关注。宿主只调用 `access.require()`，不调用关注写接口。关注层可以展示头像、名称、已发布作品数和截断简介；不展示最近作品封面，也不保留封面容器、图片请求或占位空间。
 
 ## 付费解锁
 
@@ -66,7 +70,7 @@ async function handleMemberContentClick() {
 匿名访问 → 登录 → 重新检查 → Hosted Checkout → 支付与履约 → 重新检查 → 解锁
 ```
 
-SDK 在用户明确点击后打开平台支付窗口，并持续读取新的服务端访问决定。宿主不得预开支付窗口、拼接结账 URL、监听支付提供商消息或根据 return URL、订单状态文案和本地状态授予权限。只有 `access.require()` 最终返回 `allowed: true` 才执行受保护动作。
+SDK 在用户明确点击后打开平台支付窗口，并持续读取新的服务端访问决定。宿主不得预开支付窗口、拼接结账 URL、监听支付提供商消息，或根据 return URL、订单状态文案和本地状态授予权限。只有 `access.require()` 最终返回 `allowed: true` 才执行受保护动作。
 
 ## 宿主界面
 

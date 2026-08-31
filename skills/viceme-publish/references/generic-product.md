@@ -8,6 +8,10 @@
 
 生成的 Skill 是进入 ViceMe 报价、支付、同一会话订单状态和履约的入口，不是创作者的服务实现。
 
+## 0. 赞赏发布预检
+
+原始请求同时包含赞赏，且接入流程尚未完成精确 SDK 发布预检时，先加载 `$viceme-engagement` 的仅赞赏分支。预检必须早于任何 Work 或 Product 创建、更新、编译、发布、SDK access 或宿主页写入；失败就停止，不留下新的 Work 或 Product。若该分支已完成预检并因缺少合格 Work 回到这里，不得重复预检。Product 激活并原子发布真实 Merchant Work 后，再返回同一分支对该 Work 完成接入。
+
 ## 1. 确定获准商家
 
 使用 `$viceme-creator-onboarding` 已确认并由用户选定的商家，然后运行：

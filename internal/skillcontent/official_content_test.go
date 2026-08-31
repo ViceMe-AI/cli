@@ -1,11 +1,9 @@
 package skillcontent_test
 
 import (
-	"encoding/json"
 	"io/fs"
 	"os"
 	"path"
-	"reflect"
 	"regexp"
 	"strings"
 	"testing"
@@ -128,11 +126,11 @@ func TestOfficialSkillsKeepOneChineseSourceAndMachineContracts(t *testing.T) {
 		{
 			name: "viceme-engagement",
 			machine: []string{
-				"website-verification create", "website-verification verify", "commerce-application activate", "sdk-access",
-				"--feature danmaku", "--feature tip", `data-viceme-features="danmaku,tip"`, "workKey",
+				"website-verification create", "website-verification verify", "sdk-access", "keys.test", "keys.live",
+				"--feature danmaku", "--feature tip", "0.5.0", "createViceMe", "mountDanmaku", "mountTip", "createTip",
 			},
 			semantics: []string{
-				"仅弹幕", "仅赞赏", "弹幕和赞赏", "不得仅因 HTML 移动就创建重复项", "界面能打开不代表支付已成交",
+				"仅弹幕", "仅赞赏", "弹幕加赞赏", "SANDBOX", "Headless", "宿主页与被赞赏 Work 是独立资源",
 			},
 		},
 	}
@@ -173,7 +171,7 @@ func TestOfficialSkillEntryMetadataIsChinese(t *testing.T) {
 	}
 }
 
-func TestEngagementTemplateRequiresExactBranchValues(t *testing.T) {
+func TestEngagementTemplateUsesExactMountedTipESM(t *testing.T) {
 	t.Parallel()
 
 	content, err := fs.ReadFile(cliembed.EmbeddedSkills(), "viceme-engagement/templates/single-html.html")
@@ -182,15 +180,22 @@ func TestEngagementTemplateRequiresExactBranchValues(t *testing.T) {
 	}
 	text := string(content)
 	for _, required := range []string{
-		"当前固定 Profile", "REPLACE_WITH_SDK_SCRIPT_URL", "REPLACE_WITH_WORK_KEY",
-		"REPLACE_WITH_REGION", "REPLACE_WITH_FEATURES", "不得手工推导",
+		`import { createViceMe } from "https://s3.viceme.cn/viceme-sdk/0.5.0/index.js";`,
+		`import { mountTip } from "https://s3.viceme.cn/viceme-sdk/0.5.0/tip.js";`,
+		`workKey: "wrk_test_REPLACE_WITH_PUBLIC_TEST_KEY"`, "tipHandle.destroy();", "client.destroy();",
+		"公开 PUBLISHED Work", "宿主页不因此成为 Website Work", "静态文档没有页面内卸载",
 	} {
 		if !strings.Contains(text, required) {
-			t.Fatalf("engagement template omitted authoritative branch value %q", required)
+			t.Fatalf("engagement template omitted exact Mounted Tip contract %q", required)
 		}
 	}
-	if strings.Contains(text, `data-viceme-features="tip"`) {
-		t.Fatal("engagement template hard-codes the tip-only branch")
+	if strings.Index(text, "tipHandle.destroy();") > strings.Index(text, "client.destroy();") {
+		t.Fatal("engagement template destroys the client before its Tip mount")
+	}
+	for _, forbidden := range []string{"REPLACE_WITH_SDK_SCRIPT_URL", "/viceme-sdk/v1", "data-viceme-", "window.ViceMe"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("engagement template retained legacy integration %q", forbidden)
+		}
 	}
 }
 
@@ -199,16 +204,13 @@ func TestEngagementReplacesStandaloneDanmakuAndTipSkills(t *testing.T) {
 
 	bundle := readOfficialSkillBundle(t, "viceme-engagement")
 	for _, required := range []string{
-		"仅弹幕", "仅赞赏", "弹幕和赞赏", "完整特性集合", "保留已经启用但用户没有要求移除的特性",
-		"页面目标特性集合是现有加载器特性与用户新增特性的并集", "复用并更新该标签，不得追加第二个",
-		"widget/engagement-embed.js", "tip-embed.js", "历史标签只作为迁移输入，不能继续运行", "data-creator-app-id",
-		"缺少这两种可验证身份时停止", "从 `workId` 读取 Work",
-		"不得在确认归属前写入任何 Work、SDK access 或 Website Widget", "按公开 `workKey` 精确定位 SDK access",
-		"现有 SDK hosted features 减去明确移除项，再并入页面目标特性集合", "--clear-hosted", "sdk-access disable",
-		"只有页面目标特性集合包含 `tip` 时执行本步",
-		"按 Work、kind、environment 定位唯一应用", "已有非空 Origin 集合缺少 canonical Origin 时按共享配置冲突停止",
-		"Engagement 不管理 Product 绑定或 return URL",
-		`data-viceme-features="danmaku"`, `data-viceme-features="tip"`, `data-viceme-features="danmaku,tip"`,
+		"仅弹幕", "仅赞赏", "弹幕加赞赏", "$viceme-creator-onboarding", "MerchantAccountMember(role=OWNER)",
+		"任意 kind Work", "PUBLISHED + VERIFIED Website Work", "marketRegion: cn", "页面 locale 不选择市场",
+		"完整 hosted `features`", "完整 `accessFeatures`", "精确 `configVersion`", "--clear-hosted", "sdk-access disable",
+		"create 一次返回 `keys.test` 与 `keys.live`", "update、disable、重新启用和恢复不得轮换",
+		"widget/engagement-embed.js", "tip-embed.js", "只能作为迁移输入", "data-creator-app-id",
+		"createViceMe", "mountDanmaku", "mountTip", "createTip", "PAID", "CANCELLED", "UNKNOWN",
+		"不创建、更新、暂停或激活 Commerce Application", "Website 的 follow/paid `WEBSITE_WIDGET` 与 `HOSTED_CHECKOUT`",
 	} {
 		if !strings.Contains(bundle, required) {
 			t.Fatalf("unified engagement Skill omitted branch contract %q", required)
@@ -217,6 +219,30 @@ func TestEngagementReplacesStandaloneDanmakuAndTipSkills(t *testing.T) {
 	for _, retired := range []string{"viceme-danmaku/SKILL.md", "viceme-tip/SKILL.md"} {
 		if _, err := fs.Stat(cliembed.EmbeddedSkills(), retired); err == nil {
 			t.Fatalf("standalone engagement Skill remains embedded: %s", retired)
+		}
+	}
+}
+
+func TestEngagementBranchesBeforeApplyingWebsiteOrMarketGates(t *testing.T) {
+	t.Parallel()
+
+	content, err := fs.ReadFile(cliembed.EmbeddedSkills(), "viceme-engagement/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(content)
+	branch := strings.Index(text, "## 先分支")
+	website := strings.Index(text, "## Website Work 与安全迁移")
+	if branch < 0 || website < 0 || branch >= website {
+		t.Fatal("engagement applies Website workflow before selecting the requested branch")
+	}
+	for _, required := range []string{
+		"仅弹幕不受 CN/CNY 限制", "保留所选 Profile 既有 `cn` 或 `global` 支持",
+		"任意包含 Tip 的分支", "GLOBAL 必须立即停止", "页面 locale 不选择市场",
+		"Tip 本身不增加 Origin 或 Application 门禁",
+	} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("engagement omitted branch-specific gate %q", required)
 		}
 	}
 }
@@ -657,72 +683,204 @@ func TestPublishDoesNotAdvertiseLegacyWebsitePublication(t *testing.T) {
 	}
 }
 
-func TestEngagementTipBranchIncludesRecoverableWebsiteWidgetWorkflow(t *testing.T) {
+func TestEngagementDelegatesCreatorQualification(t *testing.T) {
 	t.Parallel()
-	applicationInput := `{
-		"merchantAccountId": "<merchant-id>",
-		"workId": "<work-id>",
-		"kind": "WEBSITE_WIDGET",
-		"environment": "PRODUCTION",
-		"displayName": "<website name>",
-		"origins": ["https://creator.example"]
-	}`
-	applicationUpdateInput := `{
-		"merchantAccountId": "<merchant-id>",
-		"expectedRevision": 2,
-		"origins": ["https://creator.example"]
-	}`
 
-	for _, relativePath := range []string{
-		"viceme-engagement/SKILL.md",
-	} {
-		content, err := fs.ReadFile(cliembed.EmbeddedSkills(), relativePath)
-		if err != nil {
-			t.Fatalf("read embedded %s: %v", relativePath, err)
+	content, err := fs.ReadFile(cliembed.EmbeddedSkills(), "viceme-engagement/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(content)
+	for _, required := range []string{"$viceme-creator-onboarding", "当前 CLI 上下文", "MerchantAccountMember(role=OWNER)"} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("engagement omitted delegated creator qualification %q", required)
 		}
-		text := string(content)
-		normalized := strings.Join(strings.Fields(strings.ReplaceAll(text, "\\\n", " ")), " ")
-		for _, required := range []string{
-			"`(workId, PRODUCTION, WEBSITE_WIDGET)` 唯一",
-			"不存在时创建",
-			"绝不因现有应用显示名、Origin、return URL 或 Product 不同就创建第二个",
-			"`REVOKED` 时停止并报告该终态资源",
-			"非空但缺少 canonical Origin 时停止并报告共享配置冲突",
-			"只有 `origins` 为空时才补写 canonical Origin",
-			"`ACTIVE` 且 `origins` 为空时停止并报告共享配置冲突",
-			"不得挂起正在服务付费访问的共享应用",
-			"更新请求省略 `displayName` 与 `returnUrls`",
-			"省略 `returnUrls` 才会保留现有值",
-			"`\"returnUrls\": []` 会退役全部现有 URL",
-			"`products` 不是更新字段",
-			"commerce-application update <application-id> --input <json>",
-			"已 `ACTIVE` 且包含 canonical Origin 时跳过激活",
-			"create 响应丢失时先 list 再决定",
-			"Engagement 不管理 Product 绑定",
-		} {
-			if !strings.Contains(normalized, required) {
-				t.Fatalf("standalone %s omitted Website Widget constraint %q", relativePath, required)
+	}
+	for _, forbidden := range []string{"viceme auth status", "viceme auth login", "viceme merchant accounts", "merchant onboarding"} {
+		if strings.Contains(text, forbidden) {
+			t.Fatalf("engagement still owns creator onboarding command %q", forbidden)
+		}
+	}
+}
+
+func TestEngagementTipOnlyTargetsAnyPublishedMerchantWorkWithoutOriginGate(t *testing.T) {
+	t.Parallel()
+
+	content, err := fs.ReadFile(cliembed.EmbeddedSkills(), "viceme-engagement/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	section := sectionBetween(string(content), "## 仅赞赏的 Work 选择", "## Website Work 与安全迁移")
+	for _, required := range []string{
+		"merchant work list", "owner.kind: MERCHANT", "owner.merchantAccountId", "status: PUBLISHED",
+		"Work kind 不受限制", "$viceme-publish", "只承载 Tip UI 的宿主页不是作品证据",
+		"不读取页面 loader 来确认 Work 身份", "不执行 Website ownership verification",
+		"已有可选 Commerce Application 只能提供来源归因，不是 Tip 门禁",
+	} {
+		if !strings.Contains(section, required) {
+			t.Fatalf("tip-only branch omitted Work boundary %q", required)
+		}
+	}
+	for _, forbidden := range []string{
+		`"kind": "WEBSITE"`, "canonicalOrigin", "website-verification create",
+		"merchant commerce-application create", "merchant commerce-application update",
+		"merchant commerce-application suspend", "merchant commerce-application activate",
+	} {
+		if strings.Contains(section, forbidden) {
+			t.Fatalf("tip-only branch retained host gate %q", forbidden)
+		}
+	}
+}
+
+func TestTipBearingEngagementPreflightsExactReleaseBeforeMutation(t *testing.T) {
+	t.Parallel()
+
+	content, err := fs.ReadFile(cliembed.EmbeddedSkills(), "viceme-engagement/SKILL.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(content)
+	for _, required := range []string{
+		"https://s3.viceme.cn/viceme-sdk/0.5.0/index.js",
+		"https://s3.viceme.cn/viceme-sdk/0.5.0/tip.js",
+		"https://s3.viceme.ai/viceme-sdk/0.5.0/index.js",
+		"https://s3.viceme.ai/viceme-sdk/0.5.0/tip.js",
+		"https://s3.viceme.cn/viceme-sdk/0.5.0/danmaku.js",
+		"--connect-timeout 5", "--max-time 15", "--write-out '%{http_code}'",
+		`"$asset_url")" || exit 1`, `test "$http_code" = "200" || exit 1`,
+		"不得跟随或接受重定向", "npm view @viceme-ai/sdk@0.5.0 version --json",
+		"--fetch-timeout=15000 --fetch-retries=0", "--registry=https://registry.npmjs.org",
+		"--@viceme-ai:registry=https://registry.npmjs.org", "latest", "声明式或全局 loader",
+	} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("Tip preflight omitted exact release guard %q", required)
+		}
+	}
+	preflight := strings.Index(text, "https://s3.viceme.cn/viceme-sdk/0.5.0/index.js")
+	mutation := strings.Index(text, "merchant work sdk-access create")
+	if preflight < 0 || mutation < 0 || preflight >= mutation {
+		t.Fatal("Tip release preflight does not precede SDK access mutation")
+	}
+	for _, match := range regexp.MustCompile(`(?:viceme-sdk/|@viceme-ai/sdk@)(\d+\.\d+\.\d+)`).FindAllStringSubmatch(text, -1) {
+		if match[1] != "0.5.0" {
+			t.Fatalf("engagement references non-target SDK version %q", match[1])
+		}
+	}
+}
+
+func TestEngagementPreservesCompleteSDKAccessSnapshotAndPermanentKeys(t *testing.T) {
+	t.Parallel()
+
+	bundle := readOfficialSkillBundle(t, "viceme-engagement")
+	for _, required := range []string{
+		"完整 hosted `features`", "完整 `accessFeatures`", "精确 `configVersion`",
+		"现有 `features` 与本次分支请求的并集", "--feature danmaku", "--feature tip",
+		"不传 `--follow`、`--purchase` 或 `--clear-access`", "原样写回",
+		"create 一次返回 `keys.test` 与 `keys.live`", "不得轮换", "configVersion` 单调增加",
+		"原样保留对应 `accessFeatures`", "--clear-hosted", "sdk-access disable",
+	} {
+		if !strings.Contains(bundle, required) {
+			t.Fatalf("engagement omitted complete SDK access contract %q", required)
+		}
+	}
+}
+
+func TestEngagementDoesNotMutateCommerceApplications(t *testing.T) {
+	t.Parallel()
+
+	bundle := readOfficialSkillBundle(t, "viceme-engagement")
+	for _, forbidden := range []string{
+		"merchant commerce-application create", "merchant commerce-application update",
+		"merchant commerce-application suspend", "merchant commerce-application activate",
+	} {
+		if strings.Contains(bundle, forbidden) {
+			t.Fatalf("engagement retained Commerce Application mutation %q", forbidden)
+		}
+	}
+	for _, required := range []string{
+		"Tip 本身不增加 Origin 或 Application 门禁",
+		"组合中的 Tip 不触发任何 `WEBSITE_WIDGET` 创建、更新、暂停或激活",
+		"Website 的 follow/paid `WEBSITE_WIDGET` 与 `HOSTED_CHECKOUT`",
+	} {
+		if !strings.Contains(bundle, required) {
+			t.Fatalf("engagement omitted Commerce Application ownership boundary %q", required)
+		}
+	}
+}
+
+func TestEngagementHeadlessContractExposesOnlyPublicFacade(t *testing.T) {
+	t.Parallel()
+
+	content, err := fs.ReadFile(cliembed.EmbeddedSkills(), "viceme-engagement/references/integration-contract.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(content)
+	for _, required := range []string{
+		"GET /v1/work-sdk/:workKey/tip-config", `credentials: "omit"`, `redirect: "error"`, "AbortSignal",
+		"8 秒", "16 KiB", "TIP_CONFIG_CREDENTIALS_NOT_ALLOWED", "sourceOrigin", "no-referrer", "fail closed",
+		"viceme:tip-headless-ready", "viceme:tip-headless-init", "viceme:tip-headless-result",
+		"event.origin", "event.source", "channel", "mode=headless", "PAID", "CANCELLED", "UNKNOWN",
+	} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("Headless contract omitted public boundary %q", required)
+		}
+	}
+
+	var examples []string
+	for _, language := range []string{"js", "javascript", "ts", "typescript"} {
+		examples = append(examples, fencedBlocks(text, language)...)
+	}
+	foundHeadless := false
+	for index, example := range examples {
+		if !strings.Contains(example, "createTip(") || !strings.Contains(example, ".open(") {
+			continue
+		}
+		foundHeadless = true
+		for _, required := range []string{"createViceMe", "createTip", "getConfig", ".open(", "PAID", "CANCELLED", "UNKNOWN", "destroy"} {
+			if !strings.Contains(example, required) {
+				t.Fatalf("Headless example %d omitted facade token %q", index, required)
 			}
 		}
-		requireOrderedSteps(t, relativePath, normalized, []string{
-			"viceme --profile <profile> merchant commerce-application list --merchant <merchant-id>",
-			`"kind": "WEBSITE_WIDGET"`,
-			"viceme --profile <profile> merchant commerce-application create --input <json>",
-			"viceme --profile <profile> merchant commerce-application get <application-id> --merchant <merchant-id>",
-			"viceme --profile <profile> merchant commerce-application update <application-id> --input <json>",
-			"viceme --profile <profile> merchant commerce-application activate <application-id> --merchant <merchant-id> --expected-revision <application-revision>",
-		})
-		requireJSONBlock(t, relativePath, text, `"kind": "WEBSITE_WIDGET"`, applicationInput)
-		requireJSONBlockWithMarkers(t, relativePath, text, []string{
-			`"expectedRevision": 2`,
-			`"origins": ["https://creator.example"]`,
-		}, applicationUpdateInput)
-		applicationOffset := strings.Index(normalized, "merchant commerce-application list")
-		if applicationOffset < 0 || strings.Contains(normalized[applicationOffset:], "`ARCHIVED`") {
-			t.Fatalf("standalone %s uses a non-contract Website Widget status", relativePath)
+		lower := strings.ToLower(example)
+		for _, forbidden := range []string{"fetch(", "xmlhttprequest", "/tip-orders", "/orders/", "handofftoken", "orderno", "paymentaction"} {
+			if strings.Contains(lower, forbidden) {
+				t.Fatalf("Headless example %d exposed payment internal %q", index, forbidden)
+			}
 		}
-		if strings.Contains(normalized[applicationOffset:], "commerce-application suspend") {
-			t.Fatalf("standalone %s suspends a shared Website Widget", relativePath)
+	}
+	if !foundHeadless {
+		t.Fatal("engagement reference contains no Headless Tip example")
+	}
+}
+
+func TestEngagementExactESMExamplesOwnTheirLifecycles(t *testing.T) {
+	t.Parallel()
+
+	content, err := fs.ReadFile(cliembed.EmbeddedSkills(), "viceme-engagement/references/integration-contract.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	text := string(content)
+	for _, required := range []string{
+		`from "https://s3.viceme.cn/viceme-sdk/0.5.0/index.js"`,
+		`from "https://s3.viceme.cn/viceme-sdk/0.5.0/danmaku.js"`,
+		`from "https://s3.viceme.cn/viceme-sdk/0.5.0/tip.js"`,
+		"mountDanmaku(", "mountTip(", "createTip(", "Promise.allSettled", "tip.destroy();",
+		"danmakuHandle.destroy();", "client.destroy();", "Local Fake", "SANDBOX", "keys.test", "keys.live",
+	} {
+		if !strings.Contains(text, required) {
+			t.Fatalf("ESM lifecycle contract omitted %q", required)
+		}
+	}
+	for _, block := range fencedBlocks(text, "html") {
+		if strings.Contains(block, "createTip(") && strings.Contains(block, "mountTip(") {
+			t.Fatal("one ESM route mounts both Headless and official Tip UI")
+		}
+		for _, forbidden := range []string{"/viceme-sdk/v1", "data-viceme-", "window.ViceMe"} {
+			if strings.Contains(block, forbidden) {
+				t.Fatalf("new ESM example retained legacy integration %q", forbidden)
+			}
 		}
 	}
 }
@@ -751,6 +909,44 @@ func TestWebsitePublicationUsesCurrentWorkBoundary(t *testing.T) {
 	}
 }
 
+func TestPublishReturnsInteractionRequestsToUnifiedSkill(t *testing.T) {
+	t.Parallel()
+
+	for _, relativePath := range []string{
+		"viceme-publish/SKILL.md",
+		"viceme-publish/references/workflow.md",
+		"viceme-publish/references/generic-product.md",
+		"viceme-publish/references/website-workflow.md",
+	} {
+		content, err := fs.ReadFile(cliembed.EmbeddedSkills(), relativePath)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", relativePath, err)
+		}
+		text := string(content)
+		if !strings.Contains(text, "$viceme-engagement") {
+			t.Fatalf("%s does not return Tip/Danmaku work to the unified Skill", relativePath)
+		}
+		for _, retired := range []string{"viceme-tip", "viceme-danmaku"} {
+			if strings.Contains(text, retired) {
+				t.Fatalf("%s still routes to retired Skill %q", relativePath, retired)
+			}
+		}
+	}
+
+	website, err := fs.ReadFile(cliembed.EmbeddedSkills(), "viceme-publish/references/website-workflow.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, required := range []string{
+		"Website Widget 与 `HOSTED_CHECKOUT` 只属于这里明确配置的 Website access",
+		"不是 Standalone Tip 门禁", "Engagement 必须原样保留本流程写入的完整 `accessFeatures`",
+	} {
+		if !strings.Contains(string(website), required) {
+			t.Fatalf("website publication omitted access/Tip ownership boundary %q", required)
+		}
+	}
+}
+
 func TestWebsiteWorkSelectionDisambiguatesDuplicateOrigins(t *testing.T) {
 	t.Parallel()
 
@@ -761,10 +957,10 @@ func TestWebsiteWorkSelectionDisambiguatesDuplicateOrigins(t *testing.T) {
 		{
 			path: "viceme-engagement/SKILL.md",
 			required: []string{
-				"页面没有任何当前或历史 loader 时",
+				"页面没有可验证的当前或历史 loader 时",
 				"0 个候选时才创建新 Work",
 				"恰好 1 个候选时复用",
-				"多个候选时，在任何 Work、Website Verification、DNS、SDK access、Website Widget 或页面写入前停止",
+				"多个候选时，在任何 Work、Website Verification、DNS、SDK access 或页面写入前停止",
 				"请用户按 Work ID 选择",
 				"不得默认选择第一项、最新项、`PUBLISHED` 项或 `VERIFIED` 项",
 			},
@@ -772,11 +968,11 @@ func TestWebsiteWorkSelectionDisambiguatesDuplicateOrigins(t *testing.T) {
 		{
 			path: "viceme-publish/references/website-workflow.md",
 			required: []string{
-				"If there are no matches,",
-				"If there is exactly one match, reuse it",
-				"If there are multiple matches, stop before any Work, Website Verification, DNS, SDK",
-				"ask the user to select the Work by ID",
-				"Never select the first, newest, `PUBLISHED`, or `VERIFIED`",
+				"0 个候选时才创建新 Work",
+				"恰好 1 个候选时复用",
+				"多个候选时，在任何 Work、Website Verification、DNS、SDK access 或页面写入前停止",
+				"请用户按 Work ID 选择",
+				"不得默认选择第一项、最新项、`PUBLISHED` 项或 `VERIFIED` 项",
 			},
 		},
 	}
@@ -805,7 +1001,7 @@ func TestWebsiteAccessConfigurationBelongsToPublish(t *testing.T) {
 		"merchant work sdk-access update",
 		"--expected-config-version",
 		"--clear-access",
-		"Login never implies following",
+		"登录不等于关注",
 	} {
 		if !strings.Contains(publish, required) {
 			t.Fatalf("publish Skill omitted Website access publication contract %q", required)
@@ -836,45 +1032,23 @@ func TestWebsiteAccessConfigurationBelongsToPublish(t *testing.T) {
 	}
 }
 
-func requireOrderedSteps(t *testing.T, relativePath, text string, steps []string) {
-	t.Helper()
-	offset := 0
-	for _, step := range steps {
-		index := strings.Index(text[offset:], step)
-		if index < 0 {
-			t.Fatalf("standalone %s omitted or misordered Website Work step %q", relativePath, step)
-		}
-		offset += index + len(step)
+func sectionBetween(text, start, end string) string {
+	startOffset := strings.Index(text, start)
+	if startOffset < 0 {
+		return ""
 	}
+	section := text[startOffset:]
+	if endOffset := strings.Index(section, end); endOffset >= 0 {
+		section = section[:endOffset]
+	}
+	return section
 }
 
-func requireJSONBlock(t *testing.T, relativePath, text, marker, expected string) {
-	t.Helper()
-	requireJSONBlockWithMarkers(t, relativePath, text, []string{marker}, expected)
-}
-
-func requireJSONBlockWithMarkers(t *testing.T, relativePath, text string, markers []string, expected string) {
-	t.Helper()
-	blocks := regexp.MustCompile("(?s)```json\\s*(.*?)\\s*```").FindAllStringSubmatch(text, -1)
-	for _, block := range blocks {
-		containsAll := true
-		for _, marker := range markers {
-			containsAll = containsAll && strings.Contains(block[1], marker)
-		}
-		if !containsAll {
-			continue
-		}
-		var actualValue, expectedValue any
-		if err := json.Unmarshal([]byte(block[1]), &actualValue); err != nil {
-			t.Fatalf("standalone %s contains invalid JSON for %v: %v", relativePath, markers, err)
-		}
-		if err := json.Unmarshal([]byte(expected), &expectedValue); err != nil {
-			t.Fatal(err)
-		}
-		if !reflect.DeepEqual(actualValue, expectedValue) {
-			t.Fatalf("standalone %s contains incomplete JSON for %v\nwant: %s\n got: %s", relativePath, markers, expected, block[1])
-		}
-		return
+func fencedBlocks(text, language string) []string {
+	matches := regexp.MustCompile("(?s)```"+regexp.QuoteMeta(language)+"\\s*(.*?)\\s*```").FindAllStringSubmatch(text, -1)
+	blocks := make([]string, 0, len(matches))
+	for _, match := range matches {
+		blocks = append(blocks, match[1])
 	}
-	t.Fatalf("standalone %s omitted JSON block containing %v", relativePath, markers)
+	return blocks
 }

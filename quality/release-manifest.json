@@ -7,8 +7,8 @@
       "skill_version": "0.20.0",
       "minimum_cli_version": "0.20.0",
       "cli_compatibility": ">=0.20.0 <0.21.0",
-      "full_skill_bundle_digest": "sha256:61c8d709eb2eb6f9633743b6f61d255d5e633cd70e39021b5afbeef773116eb0",
-      "embedded_content_digest": "sha256:a38d347029f4423e690591f4cbb228d5dc2639356297d0a22fb91bb16b68405c"
+      "full_skill_bundle_digest": "sha256:f4d90ff45d222de190ad9047e011de3243ae42ae15354cc5c6ee9028b8fb99c8",
+      "embedded_content_digest": "sha256:e1ec9c5e5f175499f09ebdc9e78439a0aa7906afd614e97a0fc019a90b7e4c4d"
     },
     "viceme-creator-onboarding": {
       "skill_version": "0.20.0",
@@ -21,15 +21,15 @@
       "skill_version": "0.20.0",
       "minimum_cli_version": "0.20.0",
       "cli_compatibility": ">=0.20.0 <0.21.0",
-      "full_skill_bundle_digest": "sha256:199a91fe366a370977d11961a1550578bdbcf07aa5aa13e3cc7591c2a9f52d19",
-      "embedded_content_digest": "sha256:2299f4f98dfe0eff0e9098f682a3a46f653a33968257341d53f3a1a9ff16d743"
+      "full_skill_bundle_digest": "sha256:617423d5414177151d0f8a6a530e9d2dbccda164acc4b48037a962e4e65348a7",
+      "embedded_content_digest": "sha256:d9b9b77a64f84c88912287a1b9213b8ce037aa3fb4aab6f48bce12bbd996d391"
     },
     "viceme-publish": {
       "skill_version": "0.20.0",
       "minimum_cli_version": "0.20.0",
       "cli_compatibility": ">=0.20.0 <0.21.0",
-      "full_skill_bundle_digest": "sha256:3e08fcd0c36bdf8eac800978d37667dea7b99bf5971914a827099fe66433b085",
-      "embedded_content_digest": "sha256:c1d32f51726ff4c12f9efe16b5d1f2ffdfb8992d7aa7566e7f05045799a34f61"
+      "full_skill_bundle_digest": "sha256:c924c0cc2996e23961f94f6f950e8035088237f3bfec7317595f0d67510706bf",
+      "embedded_content_digest": "sha256:cf0b886ae3b7124876fd07b40e7d9a30205134bc81db503ccb74c316690729b8"
     },
     "viceme-shared": {
       "skill_version": "0.20.0",
