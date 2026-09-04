@@ -35,8 +35,8 @@
       "skill_version": "0.26.1",
       "minimum_cli_version": "0.26.1",
       "cli_compatibility": ">=0.26.1 <0.27.0",
-      "full_skill_bundle_digest": "sha256:7ddec045fadea3ddfa4c6b37407e01706f22eac74327065d560e36544f9684e6",
-      "embedded_content_digest": "sha256:3455fff4f9bd2c679b03797a800b3be82de538d0e7f4be981d0c2a7c3f03b73b"
+      "full_skill_bundle_digest": "sha256:a1b18222e74174e41bb30344f03239ca9662d6d2455442f155712dfeb8181f54",
+      "embedded_content_digest": "sha256:ce43beac68154df53d73da7acec5cb74dc2c7b4a767a38129d15853d5915aaad"
     },
     "let-people-interact": {
       "skill_version": "0.26.1",
