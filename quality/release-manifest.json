@@ -21,8 +21,8 @@
       "skill_version": "0.32.0",
       "minimum_cli_version": "0.32.0",
       "cli_compatibility": ">=0.32.0 <0.33.0",
-      "full_skill_bundle_digest": "sha256:cc4cfdcd5af719224bb01ed2d4a19391214626fbbf980408843bf267ae8ff530",
-      "embedded_content_digest": "sha256:f1f93349e0f421b2e50f36cac4a4cca69951b5fe946faee4062eb9aa286bad4f"
+      "full_skill_bundle_digest": "sha256:13b4445429d449233bea78915ac0d8104e1bdd63e712197f4fa89680b420b2e8",
+      "embedded_content_digest": "sha256:69ebd66966fdd4a0649ac62d0ddedb6927f4b4a959bff9e64bcd70d7672d21ea"
     },
     "customize-your-page": {
       "skill_version": "0.32.0",
@@ -35,8 +35,8 @@
       "skill_version": "0.32.0",
       "minimum_cli_version": "0.32.0",
       "cli_compatibility": ">=0.32.0 <0.33.0",
-      "full_skill_bundle_digest": "sha256:cf38e6bb24085d7038d81fcc7573eab37cdd1745d205197de14cf65f8ba31076",
-      "embedded_content_digest": "sha256:ebb018c8e0d2e9d3fcf3eadc4cf6241e99aa86f87cfa20db9055c1c4392ed909"
+      "full_skill_bundle_digest": "sha256:8f8cd716b8c1a5fe2de0f69882cd0d176a888c3f6f7a2fac6f5659e98fd51148",
+      "embedded_content_digest": "sha256:4b3c3d1815afc3c6a3b9054d09679b24195e1b5f9c2bd1b7e24a3ead8f2e705c"
     },
     "let-others-make-a-copy": {
       "skill_version": "0.32.0",
