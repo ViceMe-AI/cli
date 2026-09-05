@@ -39,6 +39,7 @@ func newReplicaCommand(runtime *Runtime) *cobra.Command {
 	for _, operation := range []string{"sales", "price", "delist", "relist"} {
 		command.AddCommand(newReplicaSalesCommand(runtime, operation))
 	}
+	command.AddCommand(newReplicaRepairHostingCommand(runtime))
 	command.AddCommand(newReplicaInstallCommand(runtime))
 	return command
 }
