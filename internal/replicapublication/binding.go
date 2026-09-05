@@ -83,15 +83,15 @@ type BindingStore struct {
 
 func (store BindingStore) Load(projectPath string) (Binding, bool, error) {
 	filename := bindingPath(projectPath)
-	info, err := os.Lstat(filename)
-	if errors.Is(err, fs.ErrNotExist) {
+	if err := privatepath.RequirePrivateDirectory(filepath.Dir(filename)); errors.Is(err, fs.ErrNotExist) {
 		return Binding{}, false, nil
+	} else if err != nil {
+		return Binding{}, false, bindingSafetyError(err)
 	}
-	if err != nil {
-		return Binding{}, false, bindingError("REPLICA_BINDING_READ_FAILED", "could not inspect the local Website Replica binding", err)
-	}
-	if !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
-		return Binding{}, false, bindingSafetyError(errors.New("Website Replica binding is not a real regular file"))
+	if err := privatepath.RequirePrivateFile(filename); errors.Is(err, fs.ErrNotExist) {
+		return Binding{}, false, nil
+	} else if err != nil {
+		return Binding{}, false, bindingSafetyError(err)
 	}
 	data, err := os.ReadFile(filename)
 	if err != nil {

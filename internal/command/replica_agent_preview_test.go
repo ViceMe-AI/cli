@@ -95,7 +95,9 @@ func TestAgentPreviewReviewedPageReachesFrozenReview(t *testing.T) {
 	var stdout bytes.Buffer
 	deps.Out = &stdout
 	args := append(replicaPublicationTestArguments(project, "reading-corner"), "--preview-url", page.URL+"/my-reading-corner.html")
-	if exit := Execute(args, deps); exit != output.ExitConfirmation || !strings.Contains(stdout.String(), "REPLICA_PUBLICATION_CONFIRMATION_REQUIRED") || !strings.Contains(stdout.String(), `"reviewedBy": "AGENT"`) || !strings.Contains(stdout.String(), "--preview-reviewed") {
+	if exit := Execute(args, deps); exit != output.ExitConfirmation || !strings.Contains(stdout.String(), "REPLICA_PUBLICATION_CONFIRMATION_REQUIRED") ||
+		!strings.Contains(stdout.String(), `"reviewedBy": "AGENT"`) || !strings.Contains(stdout.String(), `"confirmCommand": "viceme replica resume `) ||
+		strings.Contains(stdout.String(), project) {
 		t.Fatalf("single HTML did not reach reviewed freeze: exit=%d %s", exit, stdout.String())
 	}
 	for _, change := range [][]string{

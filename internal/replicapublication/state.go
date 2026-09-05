@@ -133,6 +133,21 @@ func (store Store) LoadPublication(publicationID string) (Pending, bool, error) 
 	if !uuidPattern.MatchString(publicationID) {
 		return Pending{}, false, output.Validation("REPLICA_PUBLICATION_ID_INVALID", "Website Replica Publication ID is invalid")
 	}
+	return store.loadMatching(func(pending Pending) bool {
+		return pending.Publication != nil && pending.Publication.ID == publicationID
+	})
+}
+
+func (store Store) LoadClientRequest(clientRequestID string) (Pending, bool, error) {
+	if !uuidPattern.MatchString(clientRequestID) {
+		return Pending{}, false, output.Validation("REPLICA_CLIENT_REQUEST_ID_INVALID", "Website Replica request ID is invalid")
+	}
+	return store.loadMatching(func(pending Pending) bool {
+		return pending.ClientRequestID == clientRequestID
+	})
+}
+
+func (store Store) loadMatching(matches func(Pending) bool) (Pending, bool, error) {
 	if err := privatepath.RequirePrivateDirectory(store.Directory); errors.Is(err, fs.ErrNotExist) {
 		return Pending{}, false, nil
 	} else if err != nil {
@@ -150,7 +165,7 @@ func (store Store) LoadPublication(publicationID string) (Pending, bool, error) 
 		if loadErr != nil {
 			return Pending{}, false, loadErr
 		}
-		if found && pending.Publication != nil && pending.Publication.ID == publicationID {
+		if found && matches(pending) {
 			return pending, true, nil
 		}
 	}
@@ -353,6 +368,15 @@ func (store Store) DeleteArtifact(pending Pending) error {
 	return nil
 }
 
+// DeleteRecovery removes artifacts before their state so a failed cleanup
+// remains discoverable and can be retried safely.
+func (store Store) DeleteRecovery(pending Pending) error {
+	if err := store.DeleteArtifact(pending); err != nil {
+		return err
+	}
+	return store.Delete(pending)
+}
+
 // CleanupExpiredArtifacts opportunistically removes frozen source bytes that
 // can no longer be uploaded. Pending request identity remains available so a
 // creator qualification delay can resume with the same clientRequestId after
@@ -396,7 +420,7 @@ func (store Store) CleanupExpiredArtifacts() error {
 				return err
 			}
 			if expired && (pending.Confirmation != nil || pending.ConfirmedAt != nil) {
-				if pending.Publication != nil && pending.Publication.Status == "DRAFT" {
+				if pending.ConfirmedAt != nil {
 					return nil
 				}
 				pending.Confirmation = nil

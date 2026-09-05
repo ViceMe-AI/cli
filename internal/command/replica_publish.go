@@ -159,6 +159,19 @@ func publishWebsiteReplica(ctx context.Context, runtime *Runtime, options replic
 		}
 		return synchronizeReplicaPublication(runtime, store, pending, publication)
 	}
+	if found && pending.ConfirmedAt != nil {
+		if !options.AutoApplyCreator || pending.AutoApplyCreator {
+			return createAndDriveReplicaPublication(ctx, runtime, store, pending)
+		}
+		pending, err = authorizePendingReplicaCreatorApplication(store, pending)
+		if err != nil {
+			return replicaPublicationPresentation{}, err
+		}
+		options.ConfirmationVersion = ""
+		if runtime.deps.Now().Before(pending.ArtifactExpiresAt) {
+			return createAndDriveReplicaPublication(ctx, runtime, store, pending)
+		}
+	}
 
 	if options.ConfirmationVersion != "" {
 		if !found {
@@ -168,40 +181,13 @@ func publishWebsiteReplica(ctx context.Context, runtime *Runtime, options replic
 			).WithHint("run the same publish command without --confirm to generate a fresh final review")
 		}
 		if !runtime.deps.Now().Before(pending.ArtifactExpiresAt) {
-			cleanupErr := errors.Join(store.DeleteArtifact(pending), store.Delete(pending))
-			return replicaPublicationPresentation{}, output.Confirmation(
-				"REPLICA_PUBLICATION_CONFIRMATION_EXPIRED",
-				"the thirty-minute Website Replica final review expired; the frozen source was removed",
-			).WithHint("run the same publish command without --confirm to preview and freeze a fresh source archive").WithCause(cleanupErr)
+			return replicaPublicationPresentation{}, expiredReplicaPublicationConfirmationError(store, pending)
 		}
 		if err := validateConfirmedReplicaRequest(options, pending, binding, bindingFound); err != nil {
 			return replicaPublicationPresentation{}, err
 		}
-		artifact, err := store.OpenArtifact(pending)
+		pending, err = confirmPendingReplicaPublication(runtime, store, pending, options.ConfirmationVersion)
 		if err != nil {
-			cliErr := output.AsError(err)
-			if cliErr.Subtype == "REPLICA_PUBLICATION_ARTIFACT_CHANGED" {
-				cleanupErr := errors.Join(store.DeleteArtifact(pending), store.Delete(pending))
-				cliErr.Cause = errors.Join(cliErr.Cause, cleanupErr)
-				cliErr.WithHint("run the same publish command without --confirm to freeze a fresh source archive and request a new final review")
-			}
-			return replicaPublicationPresentation{}, cliErr
-		}
-		if err := artifact.Close(); err != nil {
-			return replicaPublicationPresentation{}, output.Internal("REPLICA_PUBLICATION_ARTIFACT_READ_FAILED", "could not close the verified frozen Website Replica source", err)
-		}
-		if pending.Request.Page != nil {
-			pageArtifact, err := store.OpenPageArtifact(pending)
-			if err != nil {
-				return replicaPublicationPresentation{}, err
-			}
-			if err := pageArtifact.Close(); err != nil {
-				return replicaPublicationPresentation{}, output.Internal("REPLICA_PUBLICATION_PAGE_ARTIFACT_READ_FAILED", "could not close the verified frozen Website Replica page", err)
-			}
-		}
-		confirmedAt := runtime.deps.Now().UTC()
-		pending.ConfirmedAt = &confirmedAt
-		if err := store.Save(&pending); err != nil {
 			return replicaPublicationPresentation{}, err
 		}
 		return createAndDriveReplicaPublication(ctx, runtime, store, pending)
@@ -321,7 +307,7 @@ func publishWebsiteReplica(ctx context.Context, runtime *Runtime, options replic
 		CreatorApplicationRequestID: creatorApplicationRequestID, CreatedAt: createdAt,
 	}
 	if err := store.Save(&pending); err != nil {
-		cleanupErr := errors.Join(store.DeleteArtifact(pending), store.Delete(pending))
+		cleanupErr := store.DeleteArtifact(pending)
 		return replicaPublicationPresentation{}, errors.Join(err, cleanupErr)
 	}
 	return createAndDriveReplicaPublication(ctx, runtime, store, pending)
@@ -332,16 +318,9 @@ func createAndDriveReplicaPublication(ctx context.Context, runtime *Runtime, sto
 	if err != nil {
 		return replicaPublicationPresentation{}, err
 	}
-	request := pending.Request
-	if pending.ConfirmedAt != nil {
-		if pending.Confirmation == nil {
-			return replicaPublicationPresentation{}, output.Internal("REPLICA_PUBLICATION_CONFIRMATION_INVALID", "local Website Replica confirmation is incomplete", nil)
-		}
-		request.Confirmation = &api.WebsiteReplicaPublicationConfirmation{
-			Version: pending.Confirmation.Version, Review: pending.Confirmation.Review,
-			IssuedAt: pending.Confirmation.IssuedAt, ExpiresAt: pending.Confirmation.ExpiresAt,
-			ConfirmedAt: pending.ConfirmedAt.UTC().Format(time.RFC3339Nano),
-		}
+	request, err := replicaPublicationCreateRequest(pending)
+	if err != nil {
+		return replicaPublicationPresentation{}, err
 	}
 	progress(runtime, "Resolving Website Replica publication target")
 	response, err := client.CreateWebsiteReplicaPublication(ctx, request)
@@ -352,30 +331,63 @@ func createAndDriveReplicaPublication(ctx context.Context, runtime *Runtime, sto
 		if response.ClientRequestID != pending.ClientRequestID || response.Market != pending.Market {
 			return replicaPublicationPresentation{}, invalidReplicaResponse("Website Replica next action does not match the local publication request")
 		}
+		if pending.ConfirmedAt != nil && response.NextAction.Kind == "CONFIRM_PUBLICATION" {
+			return replicaPublicationPresentation{}, invalidReplicaResponse("a confirmed Website Replica request returned another final review")
+		}
 		return handleReplicaPublicationNextAction(ctx, runtime, store, pending, response.NextAction)
 	}
-	if err := validateLocalReplicaPublicationConfirmation(pending); err != nil {
+	pending, publication, err := acceptReadyReplicaPublication(pending, response)
+	if err != nil {
 		return replicaPublicationPresentation{}, err
+	}
+	if err := store.Save(&pending); err != nil {
+		return replicaPublicationPresentation{}, replicaPublicationStateSaveError(runtime, store, pending, publication, err)
+	}
+	return driveReplicaPublication(ctx, runtime, store, pending, publication, false)
+}
+
+func replicaPublicationCreateRequest(pending replicapublication.Pending) (api.CreateWebsiteReplicaPublicationRequest, error) {
+	request := pending.Request
+	if pending.ConfirmedAt == nil {
+		return request, nil
+	}
+	if err := validateLocalReplicaPublicationConfirmation(pending); err != nil {
+		return api.CreateWebsiteReplicaPublicationRequest{}, err
+	}
+	request.Confirmation = &api.WebsiteReplicaPublicationConfirmation{
+		Version: pending.Confirmation.Version, Review: pending.Confirmation.Review,
+		IssuedAt: pending.Confirmation.IssuedAt, ExpiresAt: pending.Confirmation.ExpiresAt,
+		ConfirmedAt: pending.ConfirmedAt.UTC().Format(time.RFC3339Nano),
+	}
+	return request, nil
+}
+
+func acceptReadyReplicaPublication(
+	pending replicapublication.Pending,
+	response api.CreateWebsiteReplicaPublicationResponse,
+) (replicapublication.Pending, api.WebsiteReplicaPublication, error) {
+	if err := validateLocalReplicaPublicationConfirmation(pending); err != nil {
+		return replicapublication.Pending{}, api.WebsiteReplicaPublication{}, err
 	}
 	if response.Publication == nil || response.Target == nil || response.Publication.ClientRequestID != pending.ClientRequestID ||
 		response.Publication.Market != pending.Market || response.Publication.Source.Digest != pending.SourceArchive.Digest ||
 		response.Publication.Source.SizeBytes != pending.SourceArchive.SizeBytes || !replicaPublicationPageMatchesRequest(*response.Publication, pending.Request) ||
 		!replicaResolvedTargetMatchesRequest(*response.Target, pending.Confirmation, pending.Request) {
-		return replicaPublicationPresentation{}, invalidReplicaResponse("Website Replica Publication does not match the frozen request")
+		return replicapublication.Pending{}, api.WebsiteReplicaPublication{}, invalidReplicaResponse("Website Replica Publication does not match the frozen request")
 	}
-	pending.Publication = &replicapublication.PublicationReference{
-		ID: response.Publication.ID, Status: response.Publication.Status, StatusURL: response.Publication.StatusURL,
-	}
+	publication := *response.Publication
+	pending.Publication = publicationReference(publication)
 	pending.Target = response.Target
-	if err := store.Save(&pending); err != nil {
-		return replicaPublicationPresentation{}, err
-	}
-	return driveReplicaPublication(ctx, runtime, store, pending, *response.Publication, false)
+	pending.TakenOver = replicaPublicationTakenOver(publication)
+	return pending, publication, nil
 }
 
 func handleReplicaPublicationNextAction(ctx context.Context, runtime *Runtime, store replicapublication.Store, pending replicapublication.Pending, action api.WebsiteReplicaPublicationNextAction) (replicaPublicationPresentation, error) {
 	resumeCommand := replicaPublishResumeCommand(pending)
-	details := map[string]any{"nextAction": action, "clientRequestId": pending.ClientRequestID, "resumeCommand": resumeCommand}
+	details := map[string]any{
+		"nextAction": action, "clientRequestId": pending.ClientRequestID,
+		"resumeCommand": resumeCommand, "cancelCommand": "viceme replica cancel " + pending.ClientRequestID,
+	}
 	switch action.Kind {
 	case "CONFIRM_PUBLICATION":
 		if action.Confirmation == nil || !replicaConfirmationMatchesRequest(*action.Confirmation, pending.Request) {
@@ -403,7 +415,7 @@ func handleReplicaPublicationNextAction(ctx context.Context, runtime *Runtime, s
 		return replicaPublicationPresentation{}, output.Authentication(
 			"REPLICA_PUBLICATION_AUTHENTICATION_REQUIRED",
 			"sign in before ViceMe can resolve an OWNER publication target; no source was uploaded",
-		).WithDetails(details).WithHint("run 'viceme auth login', then rerun the same publish command")
+		).WithDetails(details).WithHint("run 'viceme auth login', then run the reported resumeCommand")
 	case "APPLY_CREATOR":
 		if err := validateLocalReplicaPublicationConfirmation(pending); err != nil {
 			return replicaPublicationPresentation{}, err
@@ -435,7 +447,7 @@ func handleReplicaPublicationNextAction(ctx context.Context, runtime *Runtime, s
 		return replicaPublicationPresentation{}, output.Authorization(
 			"REPLICA_CREATOR_APPLICATION_PENDING",
 			"the authorized creator application was submitted; publication stopped without uploading source",
-		).WithDetails(details).WithHint("complete or await creator review, then rerun the same publish command; do not start a second publication")
+		).WithDetails(details).WithHint("complete or await creator review, then run the reported resumeCommand; do not start a second publication")
 	case "WAIT_CREATOR_REVIEW":
 		return replicaPublicationPresentation{}, output.Authorization(
 			"REPLICA_CREATOR_REVIEW_PENDING",
@@ -523,6 +535,79 @@ func validateLocalReplicaPublicationConfirmation(pending replicapublication.Pend
 		return invalidReplicaResponse("Website Replica Publication local confirmation is invalid")
 	}
 	return nil
+}
+
+func confirmPendingReplicaPublication(
+	runtime *Runtime,
+	store replicapublication.Store,
+	pending replicapublication.Pending,
+	confirmationVersion string,
+) (replicapublication.Pending, error) {
+	if pending.ConfirmedAt != nil {
+		if pending.Confirmation == nil || pending.Confirmation.Version != confirmationVersion {
+			return replicapublication.Pending{}, output.Confirmation(
+				"REPLICA_PUBLICATION_CONFIRMATION_CHANGED",
+				"the supplied confirmation version does not match the current frozen final review",
+			).WithHint("resume the local request without --confirm to continue the confirmed request")
+		}
+		return pending, nil
+	}
+	if !runtime.deps.Now().Before(pending.ArtifactExpiresAt) {
+		return replicapublication.Pending{}, expiredReplicaPublicationConfirmationError(store, pending)
+	}
+	if pending.Confirmation == nil || pending.Confirmation.Version != confirmationVersion {
+		return replicapublication.Pending{}, output.Confirmation(
+			"REPLICA_PUBLICATION_CONFIRMATION_CHANGED",
+			"the supplied confirmation version does not match the current frozen final review",
+		).WithHint("resume the local request without --confirm to generate a fresh final review")
+	}
+	artifact, err := store.OpenArtifact(pending)
+	if err != nil {
+		return replicapublication.Pending{}, changedReplicaPublicationArtifactError(store, pending, err)
+	}
+	if err := artifact.Close(); err != nil {
+		return replicapublication.Pending{}, output.Internal("REPLICA_PUBLICATION_ARTIFACT_READ_FAILED", "could not close the verified frozen Website Replica source", err)
+	}
+	if pending.Request.Page != nil {
+		pageArtifact, err := store.OpenPageArtifact(pending)
+		if err != nil {
+			return replicapublication.Pending{}, changedReplicaPublicationArtifactError(store, pending, err)
+		}
+		if err := pageArtifact.Close(); err != nil {
+			return replicapublication.Pending{}, output.Internal("REPLICA_PUBLICATION_PAGE_ARTIFACT_READ_FAILED", "could not close the verified frozen Website Replica page", err)
+		}
+	}
+	confirmedAt := runtime.deps.Now().UTC()
+	pending.ConfirmedAt = &confirmedAt
+	if err := store.Save(&pending); err != nil {
+		return replicapublication.Pending{}, err
+	}
+	return pending, nil
+}
+
+func expiredReplicaPublicationConfirmationError(store replicapublication.Store, pending replicapublication.Pending) error {
+	cleanupErr := store.DeleteArtifact(pending)
+	if cleanupErr == nil && pending.ConfirmedAt == nil {
+		pending.Confirmation = nil
+		cleanupErr = store.Save(&pending)
+	}
+	return output.Confirmation(
+		"REPLICA_PUBLICATION_CONFIRMATION_EXPIRED",
+		"the thirty-minute Website Replica final review expired; the frozen source was removed",
+	).WithDetails(map[string]any{
+		"clientRequestId": pending.ClientRequestID,
+		"cancelCommand":   "viceme replica cancel " + pending.ClientRequestID,
+	}).WithHint("run replica publish again to preview and freeze a fresh source archive; the existing request identity will be reused").WithCause(cleanupErr)
+}
+
+func changedReplicaPublicationArtifactError(store replicapublication.Store, pending replicapublication.Pending, err error) error {
+	cliErr := output.AsError(err)
+	if cliErr.Subtype == "REPLICA_PUBLICATION_ARTIFACT_CHANGED" || cliErr.Subtype == "REPLICA_PUBLICATION_PAGE_ARTIFACT_CHANGED" {
+		cleanupErr := store.DeleteRecovery(pending)
+		cliErr.Cause = errors.Join(cliErr.Cause, cleanupErr)
+		cliErr.WithHint("run replica publish again to freeze the current artifacts and request a new final review")
+	}
+	return cliErr
 }
 
 func startReplicaPublicationPreview(ctx context.Context, runtime *Runtime, options replicaPublishOptions) (replicapreview.Running, replicapublication.Preview, error) {
@@ -766,36 +851,7 @@ func validateReplicaPublishOptions(options replicaPublishOptions) error {
 }
 
 func replicaPublishResumeCommand(pending replicapublication.Pending) string {
-	request := pending.Request
-	parts := []string{"viceme replica publish", "--path", shellQuote(pending.ProjectPath), "--title", shellQuote(request.Title), "--summary", shellQuote(request.Summary), "--price-cents", fmt.Sprintf("%d", request.PriceCents)}
-	switch request.Target.Kind {
-	case "NEW_WORK":
-		parts = append(parts, "--slug", shellQuote(request.Target.Slug))
-	case "EXISTING_WORK":
-		parts = append(parts, "--work-id", request.Target.WorkID)
-	}
-	if request.MerchantAccountID != "" {
-		parts = append(parts, "--merchant-id", request.MerchantAccountID)
-	}
-	if request.CanonicalOrigin != nil {
-		parts = append(parts, "--canonical-origin", shellQuote(*request.CanonicalOrigin))
-	}
-	if pending.Preview.Verified && pending.Preview.Reused && pending.Preview.TargetURL != "" {
-		parts = append(parts, "--preview-url", shellQuote(pending.Preview.TargetURL))
-		if pending.Preview.ReviewedBy == "AGENT" {
-			parts = append(parts, "--preview-reviewed")
-		}
-	}
-	if !pending.Preview.Verified {
-		parts = append(parts, "--confirm-unverified-replica-only")
-	}
-	if pending.Hosting == "REPLICA_ONLY" {
-		parts = append(parts, "--replica-only")
-	}
-	if pending.AutoApplyCreator {
-		parts = append(parts, "--auto-apply-creator")
-	}
-	return strings.Join(parts, " ")
+	return "viceme replica resume " + pending.ClientRequestID
 }
 
 func shellQuote(value string) string {

@@ -211,11 +211,46 @@ func TestStoreCleansExpiredArtifactsAcrossProjectsWithoutDroppingRequestIdentity
 	if err != nil || !found {
 		t.Fatalf("expired request identity was dropped: found=%v err=%v", found, err)
 	}
-	if loadedExpired.ClientRequestID != expired.ClientRequestID || loadedExpired.Confirmation != nil || loadedExpired.ConfirmedAt != nil {
-		t.Fatalf("expired request was not reset safely: %#v", loadedExpired)
+	if loadedExpired.ClientRequestID != expired.ClientRequestID || loadedExpired.Confirmation == nil || loadedExpired.ConfirmedAt == nil {
+		t.Fatalf("expired confirmed request lost recovery metadata: %#v", loadedExpired)
 	}
 	if _, err := os.Stat(store.artifactFilename(fresh.ClientRequestID)); err != nil {
 		t.Fatalf("fresh artifact was removed: %v", err)
+	}
+}
+
+func TestStoreDeleteRecoveryRetainsStateWhenArtifactCleanupFails(t *testing.T) {
+	now := time.Date(2026, 9, 4, 12, 0, 0, 0, time.UTC)
+	project := newPublicationProject(t)
+	frozen, err := replicacontent.FreezeSourceArchive(project, replicacontent.FreezeSourceOptions{ExpiresAt: now.Add(30 * time.Minute)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer frozen.Cleanup()
+	store, pending := publicationStoreFixture(t, project, frozen.Summary, now)
+	if err := store.SaveArtifact(pending.ClientRequestID, frozen); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Save(&pending); err != nil {
+		t.Fatal(err)
+	}
+
+	artifactFilename := store.artifactFilename(pending.ClientRequestID)
+	if err := os.Remove(artifactFilename); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(artifactFilename, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(artifactFilename, "retained"), []byte("still present"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := store.DeleteRecovery(pending); err == nil {
+		t.Fatal("recovery deletion unexpectedly ignored an artifact cleanup failure")
+	}
+	if _, err := os.Stat(store.stateFilename(pending.ProjectFingerprint)); err != nil {
+		t.Fatalf("failed artifact cleanup removed recoverable state: %v", err)
 	}
 }
 
@@ -347,6 +382,52 @@ func TestBindingIsAtomicPrivateAndCompletedOnlyAtPublishedState(t *testing.T) {
 	}
 	if stages, err := filepath.Glob(filepath.Join(pending.ProjectPath, ".viceme", ".website-replica-*.tmp")); err != nil || len(stages) != 0 {
 		t.Fatalf("binding save left staging files: files=%v err=%v", stages, err)
+	}
+}
+
+func TestBindingLoadRejectsNonPrivateStatePaths(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission-bit regression; Windows ACL behavior is covered by privatepath tests")
+	}
+	for _, test := range []struct {
+		name   string
+		mutate func(string) error
+	}{
+		{
+			name: "binding file",
+			mutate: func(filename string) error {
+				return os.Chmod(filename, 0o644)
+			},
+		},
+		{
+			name: "binding directory",
+			mutate: func(filename string) error {
+				return os.Chmod(filepath.Dir(filename), 0o755)
+			},
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			now := time.Date(2026, 9, 4, 12, 0, 0, 0, time.UTC)
+			project := newPublicationProject(t)
+			summary := replicacontent.SourceArchiveSummary{Digest: strings.Repeat("a", 64), SizeBytes: 1024}
+			_, pending := publicationStoreFixture(t, project, summary, now)
+			publication := publicationFixture(now, "PROCESSING", "VERIFIED")
+			pending.Publication = &PublicationReference{ID: publication.ID, Status: publication.Status, StatusURL: publication.StatusURL}
+			pending.TakenOver = true
+			store := BindingStore{EndpointOrigin: pending.EndpointOrigin, Market: pending.Market, Now: func() time.Time { return now }}
+			if err := store.Save(pending.ProjectPath, pending, publication); err != nil {
+				t.Fatal(err)
+			}
+			filename := bindingPath(pending.ProjectPath)
+			if err := test.mutate(filename); err != nil {
+				t.Fatal(err)
+			}
+
+			_, _, err := store.Load(pending.ProjectPath)
+			if cliErr := output.AsError(err); err == nil || cliErr.Subtype != "REPLICA_BINDING_PERMISSION_REQUIRED" {
+				t.Fatalf("non-private %s was trusted: %#v", test.name, cliErr)
+			}
+		})
 	}
 }
 

@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -23,6 +24,7 @@ import (
 	"github.com/ViceMe-AI/cli/internal/replicapublication"
 	"github.com/ViceMe-AI/cli/internal/securestore"
 	"github.com/ViceMe-AI/cli/internal/skillcontent"
+	"github.com/gofrs/flock"
 )
 
 const (
@@ -116,6 +118,74 @@ func TestReplicaStatusPresentsProcessingAsSubmittedButNotPublished(t *testing.T)
 	message := strings.ToLower(envelope.Data.Message)
 	if !strings.Contains(message, "submitted") || !strings.Contains(message, "not published") || strings.Contains(message, "publication complete") {
 		t.Fatalf("PROCESSING was described as published: %q", envelope.Data.Message)
+	}
+}
+
+func TestReplicaStatusHoldsProjectLockWhileSynchronizingLocalState(t *testing.T) {
+	now := time.Date(2026, 9, 4, 12, 0, 0, 0, time.UTC)
+	root := t.TempDir()
+	project := newReplicaPublicationTestProject(t)
+	var store replicapublication.Store
+	var fingerprint string
+	var lockHeld atomic.Bool
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		probe := flock.New(filepath.Join(store.Directory, "project-"+fingerprint+".lock"))
+		acquired, err := probe.TryLock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if acquired {
+			if err := probe.Unlock(); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			lockHeld.Store(true)
+		}
+		writeJSONResponse(writer, replicaPublicationAPIResponse(now, "PROCESSING", "VERIFIED"))
+	}))
+	defer server.Close()
+
+	var canonicalProject string
+	var err error
+	fingerprint, canonicalProject, err = replicapublication.ProjectFingerprint(server.URL, "CN", project)
+	if err != nil {
+		t.Fatal(err)
+	}
+	store = replicapublication.Store{
+		Directory:      replicapublication.ScopedDirectory(filepath.Join(root, "config", "replica-publications"), server.URL, "CN"),
+		EndpointOrigin: server.URL, Market: "CN", Now: func() time.Time { return now },
+	}
+	source := api.WebsiteReplicaPublicationSourceArtifact{
+		FileName: "source.zip", ContentType: "application/zip", SizeBytes: 1024, Digest: replicaPublicationTestSourceDigest,
+	}
+	pending := replicapublication.Pending{
+		EndpointOrigin: server.URL, Market: "CN", ProjectPath: canonicalProject, ProjectFingerprint: fingerprint,
+		ClientRequestID: replicaPublicationTestRequestID,
+		Request: api.CreateWebsiteReplicaPublicationRequest{
+			ProtocolVersion: api.WebsiteReplicaPublicationProtocolVersion,
+			ClientRequestID: replicaPublicationTestRequestID, Market: "CN", ProjectFingerprint: fingerprint,
+			Target: api.WebsiteReplicaPublicationTarget{Kind: "NEW_WORK", Slug: "replica-site"},
+			Title:  "Replica title", Summary: "Replica summary", PriceCents: 990, Source: source,
+		},
+		SourceArchive:     replicacontent.SourceArchiveSummary{Digest: source.Digest, SizeBytes: source.SizeBytes},
+		ArtifactExpiresAt: now.Add(30 * time.Minute), Hosting: "REPLICA_ONLY", TakenOver: true,
+		Publication: &replicapublication.PublicationReference{
+			ID: replicaPublicationTestID, Status: "PROCESSING",
+			StatusURL: "https://viceme.cn/me/website-replica-publications/" + replicaPublicationTestID,
+		},
+	}
+	if err := store.Save(&pending); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Setenv(processAccessTokenEnvironment, replicaPublicationTestAccessToken)
+	dependencies := replicaPublicationTestDependencies(t, root, server, now)
+	dependencies.Out = &bytes.Buffer{}
+	if exit := Execute([]string{"replica", "status", replicaPublicationTestID}, dependencies); exit != 0 {
+		t.Fatalf("status synchronization failed: exit=%d", exit)
+	}
+	if !lockHeld.Load() {
+		t.Fatal("status read authoritative state without holding the project lock")
 	}
 }
 
@@ -368,7 +438,9 @@ func TestReplicaPublishPreviewsConfirmsUploadsAndRecordsProcessingBinding(t *tes
 	details, _ := reviewError["details"].(map[string]any)
 	review, _ := details["review"].(map[string]any)
 	pageArtifact, hasPageArtifact := review["pageArtifact"].(map[string]any)
+	expectedConfirmCommand := "viceme replica resume " + replicaPublicationTestRequestID + " --confirm " + confirmationVersion
 	if reviewError["code"] != "REPLICA_PUBLICATION_CONFIRMATION_REQUIRED" || details["confirmationVersion"] != confirmationVersion ||
+		details["resumeCommand"] != "viceme replica resume "+replicaPublicationTestRequestID || details["confirmCommand"] != expectedConfirmCommand ||
 		review["resolution"] != "CREATE" || review["merchantAccountId"] != replicaPublicationTestMerchantID ||
 		review["merchantDisplayName"] != "Replica Studio" || review["creatorAccountId"] != replicaPublicationTestCreatorID ||
 		review["creatorHandle"] != "replica-maker" || review["creatorDisplayName"] != "Replica Maker" ||
@@ -381,6 +453,9 @@ func TestReplicaPublishPreviewsConfirmsUploadsAndRecordsProcessingBinding(t *tes
 		review["sourceArchive"] == nil || review["exclusions"] == nil || review["preview"] == nil {
 		t.Fatalf("final review omitted required publication facts: %#v", reviewEnvelope)
 	}
+	if strings.Contains(reviewOutput.String(), project) {
+		t.Fatalf("final review leaked the private project path: %s", reviewOutput.String())
+	}
 	if len(uploaded) != 0 || len(uploadedPage) != 0 || createCalls != 1 {
 		t.Fatalf("unconfirmed publication uploaded artifacts: create=%d source=%d page=%d", createCalls, len(uploaded), len(uploadedPage))
 	}
@@ -390,7 +465,7 @@ func TestReplicaPublishPreviewsConfirmsUploadsAndRecordsProcessingBinding(t *tes
 
 	var submittedOutput bytes.Buffer
 	dependencies.Out = &submittedOutput
-	confirmedArguments := append(append([]string{}, arguments...), "--confirm", confirmationVersion)
+	confirmedArguments := []string{"replica", "resume", replicaPublicationTestRequestID, "--confirm", confirmationVersion}
 	if exit := Execute(confirmedArguments, dependencies); exit != 0 {
 		t.Fatalf("confirmed publication failed: exit=%d output=%q", exit, submittedOutput.String())
 	}
@@ -573,7 +648,8 @@ func TestReplicaPublishResumesSameRequestAfterLogin(t *testing.T) {
 	dependencies.Out = &firstOutput
 	if exit := Execute(arguments, dependencies); exit != output.ExitAuthentication ||
 		!strings.Contains(firstOutput.String(), "REPLICA_PUBLICATION_AUTHENTICATION_REQUIRED") ||
-		!strings.Contains(firstOutput.String(), "--preview-url "+previewURL) {
+		!strings.Contains(firstOutput.String(), `"resumeCommand": "viceme replica resume `+replicaPublicationTestRequestID+`"`) ||
+		strings.Contains(firstOutput.String(), project) {
 		t.Fatalf("anonymous publication did not return AUTHENTICATE_CREATOR: exit=%d output=%s", exit, firstOutput.String())
 	}
 
@@ -582,11 +658,170 @@ func TestReplicaPublishResumesSameRequestAfterLogin(t *testing.T) {
 	}
 	var resumedOutput bytes.Buffer
 	dependencies.Out = &resumedOutput
-	if exit := Execute(arguments, dependencies); exit != output.ExitConfirmation || !strings.Contains(resumedOutput.String(), "REPLICA_PUBLICATION_CONFIRMATION_REQUIRED") {
+	if exit := Execute([]string{"replica", "resume", replicaPublicationTestRequestID}, dependencies); exit != output.ExitConfirmation || !strings.Contains(resumedOutput.String(), "REPLICA_PUBLICATION_CONFIRMATION_REQUIRED") {
 		t.Fatalf("login recovery did not reach final review: exit=%d output=%s", exit, resumedOutput.String())
 	}
-	if createCalls != 2 || newIDCalls != 1 || previewCalls != 2 {
+	if createCalls != 2 || newIDCalls != 1 || previewCalls != 1 {
 		t.Fatalf("login recovery did not reuse one request and preview target: creates=%d ids=%d previews=%d", createCalls, newIDCalls, previewCalls)
+	}
+}
+
+func TestReplicaCancelByClientRequestIDRemovesUnacceptedFinalReview(t *testing.T) {
+	now := time.Date(2026, 9, 4, 12, 0, 0, 0, time.UTC)
+	project := newReplicaPublicationTestProject(t)
+	confirmationVersion := "wrv1-7878787878787878787878787878787878787878787878787878787878787878"
+	var remoteCalls int
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		remoteCalls++
+		if request.Method != http.MethodPost || request.URL.Path != "/v1/website-replica-publications" {
+			http.Error(writer, "local cancellation must not call the API", http.StatusInternalServerError)
+			return
+		}
+		var input map[string]any
+		if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
+			t.Fatal(err)
+		}
+		writeJSONResponse(writer, replicaConfirmationRequiredResponse(now, input, confirmationVersion))
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	dependencies := replicaPublicationTestDependencies(t, root, server, now)
+	dependencies.NewID = func() string { return replicaPublicationTestRequestID }
+	dependencies.Out = &bytes.Buffer{}
+	if exit := Execute(replicaPublicationTestArguments(project, "replica-site"), dependencies); exit != output.ExitConfirmation {
+		t.Fatalf("publication did not reach final review: exit=%d", exit)
+	}
+
+	var cancelledOutput bytes.Buffer
+	dependencies.Out = &cancelledOutput
+	if exit := Execute([]string{"replica", "cancel", replicaPublicationTestRequestID}, dependencies); exit != 0 ||
+		!strings.Contains(cancelledOutput.String(), `"status": "CANCELLED"`) ||
+		!strings.Contains(cancelledOutput.String(), `"remotePublicationCreated": false`) {
+		t.Fatalf("local final-review cancellation failed: exit=%d output=%s", exit, cancelledOutput.String())
+	}
+	if remoteCalls != 1 {
+		t.Fatalf("local cancellation made a remote request: calls=%d", remoteCalls)
+	}
+	artifacts, err := filepath.Glob(filepath.Join(root, "config", "replica-publications", "*", "artifacts", "*", "source.zip"))
+	if err != nil || len(artifacts) != 0 {
+		t.Fatalf("local cancellation retained frozen source: files=%v err=%v", artifacts, err)
+	}
+	states, err := filepath.Glob(filepath.Join(root, "config", "replica-publications", "*", "pending-*.json"))
+	if err != nil || len(states) != 0 {
+		t.Fatalf("local cancellation retained pending state: files=%v err=%v", states, err)
+	}
+}
+
+func TestReplicaCancelByClientRequestIDRecoversRemoteDraftAfterLostCreateResponse(t *testing.T) {
+	now := time.Date(2026, 9, 4, 12, 0, 0, 0, time.UTC)
+	currentTime := now
+	project := newReplicaPublicationTestProject(t)
+	confirmationVersion := "wrv1-8989898989898989898989898989898989898989898989898989898989898989"
+	var createCalls, cancelCalls int
+	var source map[string]any
+	var confirmedAt string
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.Method == http.MethodPost && request.URL.Path == "/v1/website-replica-publications":
+			createCalls++
+			var input map[string]any
+			if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
+				t.Fatal(err)
+			}
+			if createCalls == 1 {
+				source = input["source"].(map[string]any)
+				writeJSONResponse(writer, replicaConfirmationRequiredResponse(now, input, confirmationVersion))
+				return
+			}
+			confirmation, _ := input["confirmation"].(map[string]any)
+			if input["clientRequestId"] != replicaPublicationTestRequestID || confirmation["version"] != confirmationVersion {
+				t.Fatalf("cancellation recovery changed the confirmed request: %#v", input)
+			}
+			if createCalls == 2 {
+				confirmedAt, _ = confirmation["confirmedAt"].(string)
+			} else if confirmation["confirmedAt"] != confirmedAt {
+				t.Fatalf("idempotent recovery changed confirmedAt: first=%q next=%#v", confirmedAt, confirmation["confirmedAt"])
+			}
+			if createCalls <= 3 {
+				http.Error(writer, "response lost after draft creation", http.StatusServiceUnavailable)
+				return
+			}
+			writeJSONResponse(writer, map[string]any{
+				"outcome": "PUBLICATION_READY",
+				"target": map[string]any{
+					"resolution": "CREATE", "merchantAccountId": replicaPublicationTestMerchantID,
+					"workId": replicaPublicationTestWorkID, "replicaId": replicaPublicationTestReplicaID,
+					"productId": nil, "workUrl": "https://viceme.cn/replica-maker/replica-site",
+				},
+				"publication": replicaPublicationForSource(now, "DRAFT", "WAITING_UPLOAD", source),
+				"nextAction":  map[string]any{"kind": "AUTHORIZE_SOURCE_UPLOAD", "publicationId": replicaPublicationTestID},
+			})
+		case request.Method == http.MethodPost && request.URL.Path == "/v1/website-replica-publications/"+replicaPublicationTestID+"/cancel":
+			cancelCalls++
+			cancelled := replicaPublicationForSource(now, "CANCELLED", "WAITING_UPLOAD", source)
+			cancelled["submittedAt"] = now.Add(-time.Minute).Format(time.RFC3339)
+			writeJSONResponse(writer, cancelled)
+		default:
+			t.Fatalf("unexpected cancellation recovery request: %s %s", request.Method, request.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	t.Setenv(processAccessTokenEnvironment, replicaPublicationTestAccessToken)
+	root := t.TempDir()
+	dependencies := replicaPublicationTestDependencies(t, root, server, now)
+	dependencies.Now = func() time.Time { return currentTime }
+	dependencies.NewID = func() string { return replicaPublicationTestRequestID }
+	previewCalls := 0
+	dependencies.StartReplicaPreview = func(context.Context, replicapreview.Options) (replicapreview.Running, error) {
+		previewCalls++
+		return &replicaPreviewSessionStub{result: replicapreview.Result{
+			TargetURL: "http://127.0.0.1:4173/", Reused: true, ServiceKind: replicapreview.ServiceExisting,
+		}}, nil
+	}
+	arguments := replicaPublicationTestArguments(project, "replica-site")
+	dependencies.Out = &bytes.Buffer{}
+	if exit := Execute(arguments, dependencies); exit != output.ExitConfirmation {
+		t.Fatalf("publication did not reach final review: exit=%d", exit)
+	}
+	dependencies.Out = &bytes.Buffer{}
+	if exit := Execute([]string{"replica", "resume", replicaPublicationTestRequestID, "--confirm", confirmationVersion}, dependencies); exit == 0 {
+		t.Fatal("lost create response unexpectedly succeeded")
+	}
+	if createCalls != 2 {
+		t.Fatalf("confirmed request was not attempted exactly once: creates=%d", createCalls)
+	}
+	currentTime = now.Add(30 * time.Minute)
+	dependencies.Out = &bytes.Buffer{}
+	confirmedArguments := append(append([]string{}, arguments...), "--confirm", confirmationVersion)
+	if exit := Execute(confirmedArguments, dependencies); exit == 0 {
+		t.Fatal("lost idempotent replay response unexpectedly succeeded")
+	}
+	if createCalls != 3 || previewCalls != 1 {
+		t.Fatalf("expired confirmed request was not replayed exactly once without preview: creates=%d previews=%d", createCalls, previewCalls)
+	}
+
+	var cancelledOutput bytes.Buffer
+	dependencies.Out = &cancelledOutput
+	if exit := Execute([]string{"replica", "cancel", replicaPublicationTestRequestID}, dependencies); exit != 0 ||
+		!strings.Contains(cancelledOutput.String(), `"status": "CANCELLED"`) {
+		t.Fatalf("confirmed request cancellation did not recover the remote draft: exit=%d output=%s", exit, cancelledOutput.String())
+	}
+	if createCalls != 4 || cancelCalls != 1 {
+		t.Fatalf("cancellation did not reconcile and cancel one remote draft: creates=%d cancels=%d", createCalls, cancelCalls)
+	}
+	artifacts, err := filepath.Glob(filepath.Join(root, "config", "replica-publications", "*", "artifacts", "*", "source.zip"))
+	if err != nil || len(artifacts) != 0 {
+		t.Fatalf("remote draft cancellation retained frozen source: files=%v err=%v", artifacts, err)
+	}
+	states, err := filepath.Glob(filepath.Join(root, "config", "replica-publications", "*", "pending-*.json"))
+	if err != nil || len(states) != 0 {
+		t.Fatalf("remote draft cancellation retained pending state: files=%v err=%v", states, err)
+	}
+	bindingData, err := os.ReadFile(filepath.Join(project, ".viceme", "website-replica.json"))
+	if err != nil || !bytes.Contains(bindingData, []byte(`"status": "CANCELLED"`)) {
+		t.Fatalf("submitted cancellation did not preserve the platform-takeover binding: binding=%s err=%v", bindingData, err)
 	}
 }
 
@@ -1840,6 +2075,13 @@ func TestReplicaPublishAppliesForCreatorOnlyAfterExplicitAuthorization(t *testin
 	t.Setenv(processAccessTokenEnvironment, replicaPublicationTestAccessToken)
 	root := t.TempDir()
 	dependencies := replicaPublicationTestDependencies(t, root, server, now)
+	previewCalls := 0
+	dependencies.StartReplicaPreview = func(context.Context, replicapreview.Options) (replicapreview.Running, error) {
+		previewCalls++
+		return &replicaPreviewSessionStub{result: replicapreview.Result{
+			TargetURL: "http://127.0.0.1:4173/", Reused: true, ServiceKind: replicapreview.ServiceExisting,
+		}}, nil
+	}
 	ids := []string{replicaPublicationTestRequestID, applicationRequestID}
 	dependencies.NewID = func() string {
 		if len(ids) == 0 {
@@ -1859,7 +2101,7 @@ func TestReplicaPublishAppliesForCreatorOnlyAfterExplicitAuthorization(t *testin
 
 	var unauthorizedOutput bytes.Buffer
 	dependencies.Out = &unauthorizedOutput
-	confirmedArguments := append(append([]string{}, arguments...), "--confirm", initialConfirmationVersion)
+	confirmedArguments := []string{"replica", "resume", replicaPublicationTestRequestID, "--confirm", initialConfirmationVersion}
 	if exit := Execute(confirmedArguments, dependencies); exit != output.ExitConfirmation ||
 		!strings.Contains(unauthorizedOutput.String(), "REPLICA_CREATOR_APPLICATION_AUTHORIZATION_REQUIRED") {
 		t.Fatalf("unapproved creator application did not stop after final review: exit=%d output=%s", exit, unauthorizedOutput.String())
@@ -1868,7 +2110,7 @@ func TestReplicaPublishAppliesForCreatorOnlyAfterExplicitAuthorization(t *testin
 		t.Fatalf("creator application ran without authorization: calls=%d", applicationCalls)
 	}
 
-	authorizedArguments := append(append([]string{}, arguments...), "--auto-apply-creator")
+	authorizedArguments := []string{"replica", "resume", replicaPublicationTestRequestID, "--auto-apply-creator"}
 	var authorizedReviewOutput bytes.Buffer
 	dependencies.Out = &authorizedReviewOutput
 	if exit := Execute(authorizedArguments, dependencies); exit != output.ExitConfirmation ||
@@ -1879,13 +2121,267 @@ func TestReplicaPublishAppliesForCreatorOnlyAfterExplicitAuthorization(t *testin
 
 	var authorizedOutput bytes.Buffer
 	dependencies.Out = &authorizedOutput
-	authorizedConfirmedArguments := append(append([]string{}, authorizedArguments...), "--confirm", authorizedConfirmationVersion)
+	authorizedConfirmedArguments := []string{"replica", "resume", replicaPublicationTestRequestID, "--confirm", authorizedConfirmationVersion}
 	if exit := Execute(authorizedConfirmedArguments, dependencies); exit != output.ExitAuthentication ||
 		!strings.Contains(authorizedOutput.String(), "REPLICA_CREATOR_APPLICATION_PENDING") {
 		t.Fatalf("authorized creator application did not stop for review: exit=%d output=%s", exit, authorizedOutput.String())
 	}
-	if createCalls != 4 || applicationCalls != 1 || len(ids) != 0 {
-		t.Fatalf("unexpected creator application flow: creates=%d applications=%d remainingIds=%d", createCalls, applicationCalls, len(ids))
+	if createCalls != 4 || applicationCalls != 1 || previewCalls != 1 || len(ids) != 0 {
+		t.Fatalf("unexpected creator application flow: creates=%d applications=%d previews=%d remainingIds=%d", createCalls, applicationCalls, previewCalls, len(ids))
+	}
+	for _, outputText := range []string{reviewOutput.String(), unauthorizedOutput.String(), authorizedReviewOutput.String(), authorizedOutput.String()} {
+		if strings.Contains(outputText, project) {
+			t.Fatalf("creator recovery output leaked the private project path: %s", outputText)
+		}
+	}
+}
+
+func TestReplicaCreatorAuthorizationSurvivesExpiredFrozenSource(t *testing.T) {
+	issuedAt := time.Date(2026, 9, 4, 12, 0, 0, 0, time.UTC)
+	currentTime := issuedAt
+	project := newReplicaPublicationTestProject(t)
+	applicationRequestID := "abababab-abab-4bab-8bab-abababababab"
+	initialConfirmationVersion := "wrv1-1212121212121212121212121212121212121212121212121212121212121212"
+	refreshedConfirmationVersion := "wrv1-2323232323232323232323232323232323232323232323232323232323232323"
+	var createCalls, applicationCalls int
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		switch {
+		case request.Method == http.MethodPost && request.URL.Path == "/v1/website-replica-publications":
+			createCalls++
+			var input map[string]any
+			if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
+				t.Fatal(err)
+			}
+			if input["clientRequestId"] != replicaPublicationTestRequestID {
+				t.Fatalf("expired creator recovery changed main request identity: %#v", input)
+			}
+			switch createCalls {
+			case 1:
+				writeJSONResponse(writer, replicaConfirmationRequiredResponse(issuedAt, input, initialConfirmationVersion))
+				return
+			case 2:
+				confirmation, _ := input["confirmation"].(map[string]any)
+				if confirmation["version"] != initialConfirmationVersion {
+					t.Fatalf("creator requirement was not returned after confirmation: %#v", input)
+				}
+			case 3:
+				if input["confirmation"] != nil {
+					t.Fatalf("expired creator authorization reused the old final review: %#v", input)
+				}
+				writeJSONResponse(writer, replicaConfirmationRequiredResponse(currentTime, input, refreshedConfirmationVersion))
+				return
+			case 4:
+				confirmation, _ := input["confirmation"].(map[string]any)
+				if confirmation["version"] != refreshedConfirmationVersion {
+					t.Fatalf("creator application did not use the refreshed review: %#v", input)
+				}
+			default:
+				t.Fatalf("expired creator recovery made an unexpected create call: %d", createCalls)
+			}
+			writeJSONResponse(writer, map[string]any{
+				"outcome": "ACTION_REQUIRED", "clientRequestId": replicaPublicationTestRequestID, "market": "CN",
+				"nextAction": map[string]any{"kind": "APPLY_CREATOR", "applicationUrl": "https://viceme.cn/me/creator-center"},
+			})
+		case request.Method == http.MethodPost && request.URL.Path == "/v1/cli/merchant/onboarding/applications":
+			applicationCalls++
+			var input map[string]any
+			if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
+				t.Fatal(err)
+			}
+			if input["clientRequestId"] != applicationRequestID || len(input) != 1 {
+				t.Fatalf("expired creator recovery changed the application request: %#v", input)
+			}
+			writeJSONResponse(writer, merchantOnboardingFixture("APPLICATION", "SUBMITTED", nil))
+		default:
+			t.Fatalf("unexpected expired creator recovery request: %s %s", request.Method, request.URL.Path)
+		}
+	}))
+	defer server.Close()
+
+	t.Setenv(processAccessTokenEnvironment, replicaPublicationTestAccessToken)
+	root := t.TempDir()
+	dependencies := replicaPublicationTestDependencies(t, root, server, issuedAt)
+	dependencies.Now = func() time.Time { return currentTime }
+	previewCalls := 0
+	dependencies.StartReplicaPreview = func(context.Context, replicapreview.Options) (replicapreview.Running, error) {
+		previewCalls++
+		return &replicaPreviewSessionStub{result: replicapreview.Result{
+			TargetURL: "http://127.0.0.1:4173/", Reused: true, ServiceKind: replicapreview.ServiceExisting,
+		}}, nil
+	}
+	ids := []string{replicaPublicationTestRequestID, applicationRequestID}
+	dependencies.NewID = func() string {
+		if len(ids) == 0 {
+			t.Fatal("expired creator recovery allocated an unexpected identity")
+		}
+		value := ids[0]
+		ids = ids[1:]
+		return value
+	}
+	arguments := replicaPublicationTestArguments(project, "replica-site")
+	dependencies.Out = &bytes.Buffer{}
+	if exit := Execute(arguments, dependencies); exit != output.ExitConfirmation {
+		t.Fatalf("expired creator recovery did not reach initial review: exit=%d", exit)
+	}
+	dependencies.Out = &bytes.Buffer{}
+	if exit := Execute([]string{"replica", "resume", replicaPublicationTestRequestID, "--confirm", initialConfirmationVersion}, dependencies); exit != output.ExitConfirmation {
+		t.Fatalf("expired creator recovery did not reach creator authorization: exit=%d", exit)
+	}
+
+	currentTime = issuedAt.Add(31 * time.Minute)
+	var expiredOutput bytes.Buffer
+	dependencies.Out = &expiredOutput
+	if exit := Execute([]string{"replica", "resume", replicaPublicationTestRequestID, "--auto-apply-creator"}, dependencies); exit != output.ExitValidation ||
+		!strings.Contains(expiredOutput.String(), "REPLICA_PUBLICATION_ARTIFACT_EXPIRED") || strings.Contains(expiredOutput.String(), project) {
+		t.Fatalf("expired creator authorization was not persisted safely: exit=%d output=%s", exit, expiredOutput.String())
+	}
+	if createCalls != 2 || applicationCalls != 0 {
+		t.Fatalf("expired creator authorization crossed the remote boundary: creates=%d applications=%d", createCalls, applicationCalls)
+	}
+
+	var refreshedReviewOutput bytes.Buffer
+	dependencies.Out = &refreshedReviewOutput
+	refreshedArguments := append(append([]string{}, arguments...), "--auto-apply-creator")
+	if exit := Execute(refreshedArguments, dependencies); exit != output.ExitConfirmation ||
+		!strings.Contains(refreshedReviewOutput.String(), "REPLICA_PUBLICATION_CONFIRMATION_REQUIRED") ||
+		!strings.Contains(refreshedReviewOutput.String(), `"automaticCreatorApplication": true`) {
+		t.Fatalf("expired creator authorization did not produce a fresh review: exit=%d output=%s", exit, refreshedReviewOutput.String())
+	}
+
+	var applicationOutput bytes.Buffer
+	dependencies.Out = &applicationOutput
+	if exit := Execute([]string{"replica", "resume", replicaPublicationTestRequestID, "--confirm", refreshedConfirmationVersion}, dependencies); exit != output.ExitAuthentication ||
+		!strings.Contains(applicationOutput.String(), "REPLICA_CREATOR_APPLICATION_PENDING") {
+		t.Fatalf("expired creator recovery did not submit the authorized application: exit=%d output=%s", exit, applicationOutput.String())
+	}
+	if createCalls != 4 || applicationCalls != 1 || previewCalls != 2 || len(ids) != 0 {
+		t.Fatalf("unexpected expired creator recovery flow: creates=%d applications=%d previews=%d remainingIds=%d", createCalls, applicationCalls, previewCalls, len(ids))
+	}
+}
+
+func TestReplicaPublicationReadyCleansFrozenSourceWhenTakeoverStateSaveFails(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Unix permission-bit regression")
+	}
+	now := time.Date(2026, 9, 4, 12, 0, 0, 0, time.UTC)
+	project := newReplicaPublicationTestProject(t)
+	confirmationVersion := "wrv1-4545454545454545454545454545454545454545454545454545454545454545"
+	var stateDirectory string
+	createCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Method != http.MethodPost || request.URL.Path != "/v1/website-replica-publications" {
+			t.Fatalf("unexpected takeover save request: %s %s", request.Method, request.URL.Path)
+		}
+		createCalls++
+		var input map[string]any
+		if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
+			t.Fatal(err)
+		}
+		if createCalls == 1 {
+			writeJSONResponse(writer, replicaConfirmationRequiredResponse(now, input, confirmationVersion))
+			return
+		}
+		if createCalls != 2 {
+			t.Fatalf("takeover save failure made an unexpected create call: %d", createCalls)
+		}
+		if err := os.Chmod(stateDirectory, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		writeJSONResponse(writer, map[string]any{
+			"outcome": "PUBLICATION_READY",
+			"target": map[string]any{
+				"resolution": "CREATE", "merchantAccountId": replicaPublicationTestMerchantID,
+				"workId": replicaPublicationTestWorkID, "replicaId": replicaPublicationTestReplicaID,
+				"productId": nil, "workUrl": "https://viceme.cn/replica-maker/replica-site",
+			},
+			"publication": replicaPublicationForSource(now, "PROCESSING", "VERIFIED", input["source"].(map[string]any)),
+			"nextAction": map[string]any{
+				"kind": "CHECK_STATUS", "publicationId": replicaPublicationTestID,
+				"statusUrl": "https://viceme.cn/me/website-replica-publications/" + replicaPublicationTestID,
+			},
+		})
+	}))
+	defer server.Close()
+
+	t.Setenv(processAccessTokenEnvironment, replicaPublicationTestAccessToken)
+	root := t.TempDir()
+	stateDirectory = replicapublication.ScopedDirectory(filepath.Join(root, "config", "replica-publications"), server.URL, "CN")
+	t.Cleanup(func() { _ = os.Chmod(stateDirectory, 0o700) })
+	dependencies := replicaPublicationTestDependencies(t, root, server, now)
+	dependencies.NewID = func() string { return replicaPublicationTestRequestID }
+	arguments := replicaPublicationTestArguments(project, "replica-site")
+	dependencies.Out = &bytes.Buffer{}
+	if exit := Execute(arguments, dependencies); exit != output.ExitConfirmation {
+		t.Fatalf("takeover save failure did not reach final review: exit=%d", exit)
+	}
+
+	var failedOutput bytes.Buffer
+	dependencies.Out = &failedOutput
+	confirmed := append(append([]string{}, arguments...), "--confirm", confirmationVersion)
+	if exit := Execute(confirmed, dependencies); exit != output.ExitPolicy ||
+		!strings.Contains(failedOutput.String(), "REPLICA_PUBLICATION_STORAGE_PERMISSION_REQUIRED") ||
+		!strings.Contains(failedOutput.String(), `"publicationId": "`+replicaPublicationTestID+`"`) ||
+		!strings.Contains(failedOutput.String(), `"status": "PROCESSING"`) || strings.Contains(failedOutput.String(), project) {
+		t.Fatalf("takeover state save failure was not reported safely: exit=%d output=%s", exit, failedOutput.String())
+	}
+	if err := os.Chmod(stateDirectory, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	binding, found, err := (replicapublication.BindingStore{
+		EndpointOrigin: server.URL, Market: "CN", Now: func() time.Time { return now },
+	}).Load(project)
+	if err != nil || !found || binding.Publication.ID != replicaPublicationTestID || binding.Publication.Status != "PROCESSING" {
+		t.Fatalf("platform takeover was not recoverably bound after state save failure: found=%v binding=%#v err=%v", found, binding, err)
+	}
+	artifacts, err := filepath.Glob(filepath.Join(stateDirectory, "artifacts", "*", "source.zip"))
+	if err != nil || len(artifacts) != 0 {
+		t.Fatalf("platform takeover retained frozen source after state save failure: files=%v err=%v", artifacts, err)
+	}
+	states, err := filepath.Glob(filepath.Join(stateDirectory, "pending-*.json"))
+	if err != nil || len(states) != 1 {
+		t.Fatalf("platform takeover lost recoverable request state after save failure: files=%v err=%v", states, err)
+	}
+}
+
+func TestReplicaResumeStopsWhenLocalFrozenSourceExpired(t *testing.T) {
+	issuedAt := time.Date(2026, 9, 4, 12, 0, 0, 0, time.UTC)
+	currentTime := issuedAt
+	project := newReplicaPublicationTestProject(t)
+	confirmationVersion := "wrv1-6767676767676767676767676767676767676767676767676767676767676767"
+	createCalls := 0
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		createCalls++
+		var input map[string]any
+		if err := json.NewDecoder(request.Body).Decode(&input); err != nil {
+			t.Fatal(err)
+		}
+		writeJSONResponse(writer, replicaConfirmationRequiredResponse(issuedAt, input, confirmationVersion))
+	}))
+	defer server.Close()
+
+	root := t.TempDir()
+	dependencies := replicaPublicationTestDependencies(t, root, server, issuedAt)
+	dependencies.Now = func() time.Time { return currentTime }
+	dependencies.NewID = func() string { return replicaPublicationTestRequestID }
+	dependencies.Out = &bytes.Buffer{}
+	if exit := Execute(replicaPublicationTestArguments(project, "replica-site"), dependencies); exit != output.ExitConfirmation {
+		t.Fatalf("publication did not reach final review: exit=%d", exit)
+	}
+
+	currentTime = issuedAt.Add(30 * time.Minute)
+	var expiredOutput bytes.Buffer
+	dependencies.Out = &expiredOutput
+	if exit := Execute([]string{"replica", "resume", replicaPublicationTestRequestID}, dependencies); exit != output.ExitValidation ||
+		!strings.Contains(expiredOutput.String(), "REPLICA_PUBLICATION_ARTIFACT_EXPIRED") ||
+		strings.Contains(expiredOutput.String(), project) {
+		t.Fatalf("expired local resume was not stopped safely: exit=%d output=%s", exit, expiredOutput.String())
+	}
+	if createCalls != 1 {
+		t.Fatalf("expired local resume reached Shop: creates=%d", createCalls)
+	}
+	states, err := filepath.Glob(filepath.Join(root, "config", "replica-publications", "*", "pending-*.json"))
+	if err != nil || len(states) != 1 {
+		t.Fatalf("expired local resume did not retain its request identity: files=%v err=%v", states, err)
 	}
 }
 
@@ -1918,7 +2414,7 @@ func TestReplicaPublishExpiresConfirmationAndCleansFrozenSource(t *testing.T) {
 	currentTime = issuedAt.Add(30 * time.Minute)
 	var expiredOutput bytes.Buffer
 	dependencies.Out = &expiredOutput
-	confirmed := append(append([]string{}, arguments...), "--confirm", confirmationVersion)
+	confirmed := []string{"replica", "resume", replicaPublicationTestRequestID, "--confirm", confirmationVersion}
 	if exit := Execute(confirmed, dependencies); exit != output.ExitConfirmation ||
 		!strings.Contains(expiredOutput.String(), "REPLICA_PUBLICATION_CONFIRMATION_EXPIRED") {
 		t.Fatalf("expired confirmation was not rejected: exit=%d output=%s", exit, expiredOutput.String())
@@ -1931,8 +2427,8 @@ func TestReplicaPublishExpiresConfirmationAndCleansFrozenSource(t *testing.T) {
 		t.Fatalf("expired confirmation retained frozen source: files=%v err=%v", artifacts, err)
 	}
 	states, err := filepath.Glob(filepath.Join(root, "config", "replica-publications", "*", "pending-*.json"))
-	if err != nil || len(states) != 0 {
-		t.Fatalf("expired confirmation retained pending state: files=%v err=%v", states, err)
+	if err != nil || len(states) != 1 {
+		t.Fatalf("expired confirmation did not retain its request identity: files=%v err=%v", states, err)
 	}
 }
 

@@ -13,12 +13,34 @@ import (
 )
 
 func newReplicaResumeCommand(runtime *Runtime) *cobra.Command {
-	return &cobra.Command{
-		Use:   "resume <publication-id>",
+	var confirmationVersion string
+	var autoApplyCreator bool
+	command := &cobra.Command{
+		Use:   "resume <publication-or-request-id>",
 		Short: "Resume missing Website Replica upload or processing steps",
 		Args:  cobra.ExactArgs(1),
 		RunE: func(command *cobra.Command, args []string) error {
-			result, err := resumeWebsiteReplicaPublication(command.Context(), runtime, strings.TrimSpace(args[0]))
+			result, err := resumeWebsiteReplicaPublication(
+				command.Context(), runtime, strings.TrimSpace(args[0]), strings.TrimSpace(confirmationVersion), autoApplyCreator,
+			)
+			if err != nil {
+				return err
+			}
+			return runtime.business(result)
+		},
+	}
+	command.Flags().StringVar(&confirmationVersion, "confirm", "", "exact final-review confirmation version for a local request")
+	command.Flags().BoolVar(&autoApplyCreator, "auto-apply-creator", false, "authorize one idempotent creator application for a local request")
+	return command
+}
+
+func newReplicaCancelCommand(runtime *Runtime) *cobra.Command {
+	return &cobra.Command{
+		Use:   "cancel <publication-or-request-id>",
+		Short: "Cancel a local review or Website Replica Publication before activation",
+		Args:  cobra.ExactArgs(1),
+		RunE: func(command *cobra.Command, args []string) error {
+			result, err := cancelWebsiteReplicaPublication(command.Context(), runtime, strings.TrimSpace(args[0]))
 			if err != nil {
 				return err
 			}
@@ -27,83 +49,273 @@ func newReplicaResumeCommand(runtime *Runtime) *cobra.Command {
 	}
 }
 
-func newReplicaCancelCommand(runtime *Runtime) *cobra.Command {
-	return &cobra.Command{
-		Use:   "cancel <publication-id>",
-		Short: "Cancel a Website Replica Publication before activation",
-		Args:  cobra.ExactArgs(1),
-		RunE: func(command *cobra.Command, args []string) error {
-			if err := requireReplicaPublicationCN(runtime); err != nil {
-				return err
-			}
-			publicationID := strings.TrimSpace(args[0])
-			if !replicaUUIDPattern.MatchString(publicationID) {
-				return output.Validation("REPLICA_PUBLICATION_ID_INVALID", "Website Replica Publication ID must be a UUID")
-			}
-			store := replicaPublicationStore(runtime)
-			if err := store.CleanupExpiredArtifacts(); err != nil {
-				return err
-			}
-			progress(runtime, "Cancelling Website Replica Publication")
-			publication, err := runtime.client().CancelWebsiteReplicaPublication(command.Context(), publicationID)
-			if err != nil {
-				return err
-			}
-			pending, found, err := store.LoadPublication(publicationID)
-			if err != nil {
-				return err
-			}
-			if found {
-				presentation, err := synchronizeReplicaPublication(runtime, store, pending, publication)
-				if err != nil {
-					return err
-				}
-				return runtime.business(presentation)
-			}
-			return runtime.business(presentReplicaPublication(publication))
-		},
-	}
-}
-
-func resumeWebsiteReplicaPublication(ctx context.Context, runtime *Runtime, publicationID string) (replicaPublicationPresentation, error) {
+func resumeWebsiteReplicaPublication(
+	ctx context.Context,
+	runtime *Runtime,
+	publicationOrRequestID string,
+	confirmationVersion string,
+	autoApplyCreator bool,
+) (replicaPublicationPresentation, error) {
 	if err := requireReplicaPublicationCN(runtime); err != nil {
 		return replicaPublicationPresentation{}, err
 	}
-	if !replicaUUIDPattern.MatchString(publicationID) {
-		return replicaPublicationPresentation{}, output.Validation("REPLICA_PUBLICATION_ID_INVALID", "Website Replica Publication ID must be a UUID")
+	if !replicaUUIDPattern.MatchString(publicationOrRequestID) {
+		return replicaPublicationPresentation{}, output.Validation("REPLICA_PUBLICATION_ID_INVALID", "Website Replica Publication or request ID must be a UUID")
+	}
+	if confirmationVersion != "" && !replicaConfirmationVersionPattern.MatchString(confirmationVersion) {
+		return replicaPublicationPresentation{}, output.Validation("REPLICA_PUBLICATION_CONFIRMATION_INVALID", "--confirm must be the exact wrv1 confirmation version")
 	}
 	store := replicaPublicationStore(runtime)
 	if err := store.CleanupExpiredArtifacts(); err != nil {
 		return replicaPublicationPresentation{}, err
 	}
-	pending, found, err := store.LoadPublication(publicationID)
+	pending, found, err := loadReplicaPublicationPending(store, publicationOrRequestID)
 	if err != nil {
 		return replicaPublicationPresentation{}, err
 	}
+	if found {
+		return resumeLocalReplicaPublication(ctx, runtime, store, publicationOrRequestID, pending, confirmationVersion, autoApplyCreator)
+	}
+	if confirmationVersion != "" || autoApplyCreator {
+		return replicaPublicationPresentation{}, output.Validation(
+			"REPLICA_PUBLICATION_RECOVERY_NOT_FOUND",
+			"no matching local Website Replica request exists for the requested confirmation or creator authorization",
+		)
+	}
+	publicationID := publicationOrRequestID
 	progress(runtime, "Reading authoritative Website Replica Publication status")
 	publication, err := runtime.client().GetWebsiteReplicaPublication(ctx, publicationID)
 	if err != nil {
 		return replicaPublicationPresentation{}, err
 	}
-	if !found {
-		if publication.Status == "DRAFT" {
-			return replicaPublicationPresentation{}, output.Validation(
-				"REPLICA_PUBLICATION_RECOVERY_NOT_FOUND",
-				"this draft needs its original frozen source, but no matching local recovery state exists",
-			).WithDetails(map[string]any{
-				"publicationId": publication.ID, "statusUrl": publication.StatusURL,
-			}).WithHint("return to the original project and CLI profile, or cancel this draft before rebuilding it")
-		}
-		if publication.Status == "FAILED" && publication.Failure != nil && publication.Failure.Retryable && hasReplicaPublicationAction(publication, "RETRY") {
-			progress(runtime, "Retrying Website Replica Publication processing")
-			publication, err = runtime.client().RetryWebsiteReplicaPublication(ctx, publicationID)
-			if err != nil {
-				return replicaPublicationPresentation{}, err
-			}
-		}
-		return presentReplicaPublication(publication), nil
+	if publication.Status == "DRAFT" {
+		return replicaPublicationPresentation{}, output.Validation(
+			"REPLICA_PUBLICATION_RECOVERY_NOT_FOUND",
+			"this draft needs its original frozen source, but no matching local recovery state exists",
+		).WithDetails(map[string]any{
+			"publicationId": publication.ID, "statusUrl": publication.StatusURL,
+		}).WithHint("return to the original project and CLI profile, or cancel this draft before rebuilding it")
 	}
-	return driveReplicaPublication(ctx, runtime, store, pending, publication, true)
+	if publication.Status == "FAILED" && publication.Failure != nil && publication.Failure.Retryable && hasReplicaPublicationAction(publication, "RETRY") {
+		progress(runtime, "Retrying Website Replica Publication processing")
+		publication, err = runtime.client().RetryWebsiteReplicaPublication(ctx, publicationID)
+		if err != nil {
+			return replicaPublicationPresentation{}, err
+		}
+	}
+	return presentReplicaPublication(publication), nil
+}
+
+func resumeLocalReplicaPublication(
+	ctx context.Context,
+	runtime *Runtime,
+	store replicapublication.Store,
+	publicationOrRequestID string,
+	pending replicapublication.Pending,
+	confirmationVersion string,
+	autoApplyCreator bool,
+) (_ replicaPublicationPresentation, returnErr error) {
+	pending, found, lock, err := lockAndReloadReplicaPublicationPending(store, pending, func() (replicapublication.Pending, bool, error) {
+		return loadReplicaPublicationPending(store, publicationOrRequestID)
+	})
+	if err != nil {
+		return replicaPublicationPresentation{}, err
+	}
+	defer func() { returnErr = errors.Join(returnErr, lock.Unlock()) }()
+	if !found {
+		return replicaPublicationPresentation{}, output.Validation("REPLICA_PUBLICATION_RECOVERY_NOT_FOUND", "local Website Replica recovery state no longer exists")
+	}
+	if pending.Publication != nil {
+		if confirmationVersion != "" || autoApplyCreator {
+			return replicaPublicationPresentation{}, output.Validation(
+				"REPLICA_PUBLICATION_ALREADY_CREATED",
+				"confirmation and creator-application flags apply only before platform takeover",
+			)
+		}
+		progress(runtime, "Reading authoritative Website Replica Publication status")
+		publication, err := runtime.client().GetWebsiteReplicaPublication(ctx, pending.Publication.ID)
+		if err != nil {
+			return replicaPublicationPresentation{}, err
+		}
+		return driveReplicaPublication(ctx, runtime, store, pending, publication, true)
+	}
+	if autoApplyCreator && !pending.AutoApplyCreator {
+		pending, err = authorizePendingReplicaCreatorApplication(store, pending)
+		if err != nil {
+			return replicaPublicationPresentation{}, err
+		}
+		confirmationVersion = ""
+	}
+	if !runtime.deps.Now().Before(pending.ArtifactExpiresAt) && pending.ConfirmedAt == nil {
+		if confirmationVersion != "" {
+			return replicaPublicationPresentation{}, expiredReplicaPublicationConfirmationError(store, pending)
+		}
+		hint := "run replica publish again from the original project to preview and freeze fresh artifacts; the existing request identity will be reused"
+		if autoApplyCreator {
+			hint = "rerun replica publish from the original project with --auto-apply-creator to preview and freeze fresh artifacts; the existing request identity will be reused"
+		}
+		return replicaPublicationPresentation{}, output.Validation(
+			"REPLICA_PUBLICATION_ARTIFACT_EXPIRED",
+			"the local Website Replica recovery artifacts expired and were removed",
+		).WithDetails(map[string]any{
+			"clientRequestId": pending.ClientRequestID,
+			"cancelCommand":   "viceme replica cancel " + pending.ClientRequestID,
+		}).WithHint(hint)
+	}
+
+	if confirmationVersion != "" {
+		pending, err = confirmPendingReplicaPublication(runtime, store, pending, confirmationVersion)
+		if err != nil {
+			return replicaPublicationPresentation{}, err
+		}
+	}
+	return createAndDriveReplicaPublication(ctx, runtime, store, pending)
+}
+
+func authorizePendingReplicaCreatorApplication(
+	store replicapublication.Store,
+	pending replicapublication.Pending,
+) (replicapublication.Pending, error) {
+	pending.AutoApplyCreator = true
+	pending.Confirmation = nil
+	pending.ConfirmedAt = nil
+	if err := store.Save(&pending); err != nil {
+		return replicapublication.Pending{}, err
+	}
+	return pending, nil
+}
+
+func cancelWebsiteReplicaPublication(ctx context.Context, runtime *Runtime, publicationOrRequestID string) (any, error) {
+	if err := requireReplicaPublicationCN(runtime); err != nil {
+		return nil, err
+	}
+	if !replicaUUIDPattern.MatchString(publicationOrRequestID) {
+		return nil, output.Validation("REPLICA_PUBLICATION_ID_INVALID", "Website Replica Publication or request ID must be a UUID")
+	}
+	store := replicaPublicationStore(runtime)
+	if err := store.CleanupExpiredArtifacts(); err != nil {
+		return nil, err
+	}
+	pending, found, err := loadReplicaPublicationPending(store, publicationOrRequestID)
+	if err != nil {
+		return nil, err
+	}
+	if found {
+		return cancelLocalReplicaPublication(ctx, runtime, store, publicationOrRequestID, pending)
+	}
+	progress(runtime, "Cancelling Website Replica Publication")
+	publication, err := runtime.client().CancelWebsiteReplicaPublication(ctx, publicationOrRequestID)
+	if err != nil {
+		return nil, err
+	}
+	return presentReplicaPublication(publication), nil
+}
+
+func cancelLocalReplicaPublication(
+	ctx context.Context,
+	runtime *Runtime,
+	store replicapublication.Store,
+	publicationOrRequestID string,
+	pending replicapublication.Pending,
+) (_ any, returnErr error) {
+	pending, found, lock, err := lockAndReloadReplicaPublicationPending(store, pending, func() (replicapublication.Pending, bool, error) {
+		return loadReplicaPublicationPending(store, publicationOrRequestID)
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer func() { returnErr = errors.Join(returnErr, lock.Unlock()) }()
+	if !found {
+		return nil, output.Validation("REPLICA_PUBLICATION_RECOVERY_NOT_FOUND", "local Website Replica recovery state no longer exists")
+	}
+	if pending.Publication == nil && pending.ConfirmedAt != nil {
+		progress(runtime, "Reconciling the confirmed Website Replica request before cancellation")
+		pending, err = reconcileReplicaPublicationForCancellation(ctx, runtime, store, pending)
+		if err != nil {
+			return nil, err
+		}
+	}
+	if pending.Publication == nil {
+		progress(runtime, "Cancelling local Website Replica final review")
+		if err := store.DeleteRecovery(pending); err != nil {
+			return nil, err
+		}
+		return replicaLocalCancellationPresentation{
+			ClientRequestID: pending.ClientRequestID, Status: "CANCELLED",
+			Message:                  "Local Website Replica final review was cancelled; no Publication was created.",
+			RemotePublicationCreated: false, ArtifactsRemoved: true,
+		}, nil
+	}
+	progress(runtime, "Cancelling Website Replica Publication")
+	publication, err := runtime.client().CancelWebsiteReplicaPublication(ctx, pending.Publication.ID)
+	if err != nil {
+		return nil, err
+	}
+	return synchronizeReplicaPublication(runtime, store, pending, publication)
+}
+
+func reconcileReplicaPublicationForCancellation(
+	ctx context.Context,
+	runtime *Runtime,
+	store replicapublication.Store,
+	pending replicapublication.Pending,
+) (replicapublication.Pending, error) {
+	request, err := replicaPublicationCreateRequest(pending)
+	if err != nil {
+		return replicapublication.Pending{}, err
+	}
+	client := runtime.client()
+	response, err := client.CreateWebsiteReplicaPublication(ctx, request)
+	if err != nil {
+		return replicapublication.Pending{}, err
+	}
+	if response.Outcome == "ACTION_REQUIRED" {
+		if response.ClientRequestID != pending.ClientRequestID || response.Market != pending.Market {
+			return replicapublication.Pending{}, invalidReplicaResponse("Website Replica cancellation recovery does not match the local request")
+		}
+		if response.NextAction.PublicationID == "" {
+			return pending, nil
+		}
+		if !replicaUUIDPattern.MatchString(response.NextAction.PublicationID) {
+			return replicapublication.Pending{}, invalidReplicaResponse("Website Replica cancellation recovery returned an invalid Publication identity")
+		}
+		publication, err := client.GetWebsiteReplicaPublication(ctx, response.NextAction.PublicationID)
+		if err != nil {
+			return replicapublication.Pending{}, err
+		}
+		if response.NextAction.Kind == "CHECK_STATUS" && publication.StatusURL != response.NextAction.StatusURL {
+			return replicapublication.Pending{}, invalidReplicaResponse("Website Replica cancellation recovery returned a mismatched status action")
+		}
+		pending.Publication = publicationReference(publication)
+		if err := validateReplicaPublicationRecovery(pending, publication); err != nil {
+			return replicapublication.Pending{}, err
+		}
+		pending.TakenOver = replicaPublicationTakenOver(publication)
+	} else {
+		pending, _, err = acceptReadyReplicaPublication(pending, response)
+		if err != nil {
+			return replicapublication.Pending{}, err
+		}
+	}
+	if err := store.Save(&pending); err != nil {
+		return replicapublication.Pending{}, err
+	}
+	return pending, nil
+}
+
+func replicaPublicationLockScopeChanged() error {
+	return output.Validation(
+		"REPLICA_PUBLICATION_RECOVERY_CHANGED",
+		"local Website Replica recovery state changed while its operation lock was being acquired",
+	).WithHint("retry the same recovery command")
+}
+
+func loadReplicaPublicationPending(store replicapublication.Store, publicationOrRequestID string) (replicapublication.Pending, bool, error) {
+	pending, found, err := store.LoadClientRequest(publicationOrRequestID)
+	if err != nil || found {
+		return pending, found, err
+	}
+	return store.LoadPublication(publicationOrRequestID)
 }
 
 func driveReplicaPublication(ctx context.Context, runtime *Runtime, store replicapublication.Store, pending replicapublication.Pending, publication api.WebsiteReplicaPublication, allowRetry bool) (replicaPublicationPresentation, error) {
@@ -285,15 +497,11 @@ func synchronizeReplicaPublication(runtime *Runtime, store replicapublication.St
 		return replicaPublicationPresentation{}, err
 	}
 	pending.Publication = publicationReference(publication)
-	if publication.Status == "PROCESSING" || publication.Status == "PUBLISHED" || publication.Status == "PUBLISHED_DEGRADED" ||
-		(publication.Status == "FAILED" && publication.SubmittedAt != nil) {
+	if replicaPublicationTakenOver(publication) {
 		pending.TakenOver = true
 	}
 	if err := store.Save(&pending); err != nil {
-		if pending.TakenOver {
-			err = errors.Join(err, store.DeleteArtifact(pending))
-		}
-		return replicaPublicationPresentation{}, err
+		return replicaPublicationPresentation{}, replicaPublicationStateSaveError(runtime, store, pending, publication, err)
 	}
 
 	bindingStore := replicaBindingStore(runtime)
@@ -324,6 +532,29 @@ func synchronizeReplicaPublication(runtime *Runtime, store replicapublication.St
 		}
 	}
 	return presentReplicaPublication(publication), nil
+}
+
+func replicaPublicationStateSaveError(
+	runtime *Runtime,
+	store replicapublication.Store,
+	pending replicapublication.Pending,
+	publication api.WebsiteReplicaPublication,
+	saveErr error,
+) error {
+	if !pending.TakenOver {
+		return saveErr
+	}
+	err := errors.Join(
+		saveErr,
+		replicaBindingStore(runtime).Save(pending.ProjectPath, pending, publication),
+		store.DeleteArtifact(pending),
+	)
+	return withReplicaPublicationRecovery(err, publication)
+}
+
+func replicaPublicationTakenOver(publication api.WebsiteReplicaPublication) bool {
+	return publication.Status == "PROCESSING" || publication.Status == "PUBLISHED" || publication.Status == "PUBLISHED_DEGRADED" ||
+		((publication.Status == "FAILED" || publication.Status == "CANCELLED") && publication.SubmittedAt != nil)
 }
 
 func publicationReference(publication api.WebsiteReplicaPublication) *replicapublication.PublicationReference {
@@ -384,17 +615,14 @@ func withReplicaPublicationRecovery(err error, publication api.WebsiteReplicaPub
 	cliErr := output.AsError(err)
 	cliErr.PublicationID = publication.ID
 	cliErr.ConsoleURL = publication.StatusURL
-	cliErr.WithDetails(map[string]any{
-		"publicationId": publication.ID,
-		"statusUrl":     publication.StatusURL,
-		"resume":        map[string]string{"command": "viceme replica resume " + publication.ID},
-	})
+	cliErr.WithDetails(replicaRecoveryDetails(publication))
 	return cliErr
 }
 
 func replicaRecoveryDetails(publication api.WebsiteReplicaPublication) map[string]any {
 	return map[string]any{
 		"publicationId": publication.ID,
+		"status":        publication.Status,
 		"statusUrl":     publication.StatusURL,
 		"resume":        map[string]string{"command": "viceme replica resume " + publication.ID},
 	}
